@@ -1,0 +1,31 @@
+# Build outputs
+build/
+cmake-build-*/
+out/
+*.elf
+*.bin
+*.hex
+*.map
+*.list
+*.lst
+*.o
+*.d
+*.su
+*.cyclo
+*.obj
+*.a
+
+# IDE & Editor files
+.vscode/
+.idea/
+*.launch
+*.jlink
+JLinkLog.txt
+compile_commands.json
+
+# CubeMX temp / backup files
+*.bak
+*.tmp
+*~
+.DS_Store
+Thumbs.db
