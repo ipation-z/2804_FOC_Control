@@ -21,7 +21,11 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include <math.h>
+#include "foc_config.h"
+#include "bsp_led.h"
+#include "bsp_vbus.h"
+#include "vofa_debug.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -59,7 +63,7 @@ UART_HandleTypeDef huart1;
 DMA_HandleTypeDef hdma_usart1_tx;
 
 /* USER CODE BEGIN PV */
-
+static bsp_vbus_t g_vbus;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -126,13 +130,50 @@ int main(void)
   MX_TIM1_Init();
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
+  /* Phase 1: 板级基础验证 (RGB开机自检 + VOFA+ DMA + 母线电压采样) */
+  bsp_led_boot_sequence();
+  vofa_init(&huart1);
+  if (bsp_vbus_init(&g_vbus, &hadc1, 0.1f) != HAL_OK)
+  {
+    Error_Handler();
+  }
 
+  uint32_t last_tick_ms = HAL_GetTick();
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+    uint32_t now_ms = HAL_GetTick();
+
+    /* 每 10ms (100Hz) 采样一次母线电压并向 VOFA+ 推一帧波形 */
+    if ((now_ms - last_tick_ms) >= 10U)
+    {
+      last_tick_ms = now_ms;
+
+      (void)bsp_vbus_sample(&g_vbus);
+
+      /* 状态灯联动: 电压正常绿灯慢闪, 欠压/过压红灯快闪 */
+      bsp_led_state_t led_state = (bsp_vbus_get_status(&g_vbus) == VBUS_STATUS_OK)
+                                      ? LED_STATE_NORMAL
+                                      : LED_STATE_FAULT_VBUS;
+      bsp_led_update_state(led_state, now_ms);
+
+      /* VOFA+ JustFloat 4 通道调试波形:
+       * ch0 (I0): 滤波后母线电压 (V)
+       * ch1 (I1): 原始未滤波母线电压 (V)
+       * ch2 (I2): 1Hz 正弦测试波 (-1.0 ~ +1.0, 用于确认波形绑定与采样率)
+       * ch3 (I3): 母线状态码 (0=正常, 1=欠压, 2=过压)
+       */
+      float t_sec = (float)now_ms * 0.001f;
+      float vofa_ch[4];
+      vofa_ch[0] = bsp_vbus_get_voltage(&g_vbus);
+      vofa_ch[1] = g_vbus.raw_voltage_v;
+      vofa_ch[2] = sinf(6.2831853f * 1.0f * t_sec);
+      vofa_ch[3] = (float)bsp_vbus_get_status(&g_vbus);
+      (void)vofa_send_justfloat(vofa_ch, 4U);
+    }
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -439,12 +480,8 @@ static void MX_OPAMP1_Init(void)
   hopamp1.Init.TimerControlledMuxmode = OPAMP_TIMERCONTROLLEDMUXMODE_DISABLE;
   hopamp1.Init.PgaConnect = OPAMP_PGA_CONNECT_INVERTINGINPUT_IO0_BIAS;
   hopamp1.Init.PgaGain = OPAMP_PGA_GAIN_8_OR_MINUS_7;
-  hopamp1.Init.UserTrimming = OPAMP_TRIMMING_USER;
+  hopamp1.Init.UserTrimming = OPAMP_TRIMMING_FACTORY;
   if (HAL_OPAMP_Init(&hopamp1) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  if (HAL_OPAMP_SelfCalibrate(&hopamp1) != HAL_OK)
   {
     Error_Handler();
   }
@@ -477,12 +514,8 @@ static void MX_OPAMP2_Init(void)
   hopamp2.Init.TimerControlledMuxmode = OPAMP_TIMERCONTROLLEDMUXMODE_DISABLE;
   hopamp2.Init.PgaConnect = OPAMP_PGA_CONNECT_INVERTINGINPUT_IO0_BIAS;
   hopamp2.Init.PgaGain = OPAMP_PGA_GAIN_8_OR_MINUS_7;
-  hopamp2.Init.UserTrimming = OPAMP_TRIMMING_USER;
+  hopamp2.Init.UserTrimming = OPAMP_TRIMMING_FACTORY;
   if (HAL_OPAMP_Init(&hopamp2) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  if (HAL_OPAMP_SelfCalibrate(&hopamp2) != HAL_OK)
   {
     Error_Handler();
   }
@@ -515,12 +548,8 @@ static void MX_OPAMP3_Init(void)
   hopamp3.Init.TimerControlledMuxmode = OPAMP_TIMERCONTROLLEDMUXMODE_DISABLE;
   hopamp3.Init.PgaConnect = OPAMP_PGA_CONNECT_INVERTINGINPUT_IO0_BIAS;
   hopamp3.Init.PgaGain = OPAMP_PGA_GAIN_8_OR_MINUS_7;
-  hopamp3.Init.UserTrimming = OPAMP_TRIMMING_USER;
+  hopamp3.Init.UserTrimming = OPAMP_TRIMMING_FACTORY;
   if (HAL_OPAMP_Init(&hopamp3) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  if (HAL_OPAMP_SelfCalibrate(&hopamp3) != HAL_OK)
   {
     Error_Handler();
   }
@@ -681,7 +710,7 @@ static void MX_USART1_UART_Init(void)
 
   /* USER CODE END USART1_Init 1 */
   huart1.Instance = USART1;
-  huart1.Init.BaudRate = 921600;
+  huart1.Init.BaudRate = 115200;
   huart1.Init.WordLength = UART_WORDLENGTH_8B;
   huart1.Init.StopBits = UART_STOPBITS_1;
   huart1.Init.Parity = UART_PARITY_NONE;
@@ -780,7 +809,10 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
-
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
+{
+  vofa_tx_cplt_handler(huart);
+}
 /* USER CODE END 4 */
 
 /**

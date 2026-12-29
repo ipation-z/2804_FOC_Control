@@ -18,6 +18,8 @@ out/
 # IDE & Editor files
 .vscode/
 .idea/
+.settings/
+.clangd
 *.launch
 *.jlink
 JLinkLog.txt

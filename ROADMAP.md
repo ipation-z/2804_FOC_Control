@@ -11,8 +11,8 @@
 | 阶段 | 模块目标 | 核心调试/验收标准 | 建议 Git 版本 Tag | 状态 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Phase 0** | CubeMX 外设基线 + CMake 工程 + Git 建库 | 全部引脚/时钟/OPAMP/ADC/TIM1/SPI3/FDCAN/NVIC 核对无误 | `v0.1.0-cubemx-base` | ✅ 已完成 |
-| **Phase 1** | 基础 BSP：RGB 灯 + UART DMA (VOFA+) + 母线电压 `VM_ADC` | 170 MHz 正常跑通；VOFA+ JustFloat 波形流畅无丢包；`VM` 读数与万用表误差 `< 0.1 V` | `v0.2.0-bsp-vofa` | ⬜ 待开始 |
-| **Phase 2** | 磁编码器：`MT6701` SPI3 SSI 读数 + CRC + 多圈 & 速度估算 | 手转一圈角度 `0 → 2π` 线性无跳变、CRC 零错、静止速度噪声极小 | `v0.3.0-mt6701` | ⬜ 待开始 |
+| **Phase 1** | 基础 BSP：RGB 灯 + UART DMA (VOFA+) + 母线电压 `VM_ADC` | 170 MHz 正常跑通；VOFA+ JustFloat 波形流畅无丢包；`VM` 读数与万用表误差 `< 0.1 V` | `v0.2.0-bsp-vofa` | ✅ 已完成 |
+| **Phase 2** | 磁编码器：`MT6701` SPI3 SSI 读数 + CRC + 多圈 & 速度估算 | 手转一圈角度 `0 → 2π` 线性无跳变、CRC 零错、静止速度噪声极小 | `v0.3.0-mt6701` | 🔄 进行中 |
 | **Phase 3** | `CORDIC` + 7 段式 SVPWM + 电压开环强拖 | 限流电源下低压（0.5~1V）平稳匀速旋转、MOS 不烫、确认相序正常 | `v0.4.0-svpwm-openloop` | ⬜ 待开始 |
 | **Phase 4** | 电角度零偏 & 极性自动标定 + 电压闭环 FOC | 自动对齐零电角度与方向；给正/负 `Uq` 正反转对称丝滑无丢步 | `v0.5.0-voltage-foc` | ⬜ 待开始 |
 | **Phase 5** | 三相下桥臂电流采样验证（OPAMP + ADC1/2 同步注入） | 空载零偏校准（~2048/1.65V）；旋转时 $I_a, I_b, I_c$ 对称正弦、$I_a+I_b+I_c \approx 0$、$I_d \approx 0$、相序和符号完全正确 | `v0.6.0-current-sense` | ⬜ 待开始 |
