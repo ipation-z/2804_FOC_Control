@@ -51,6 +51,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     App/Src/mt6701.c
     App/Src/foc_math.c
     App/Src/foc_pwm.c
+    App/Src/foc_core.c
 )
 
 # Add include paths

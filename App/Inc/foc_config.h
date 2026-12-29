@@ -49,16 +49,11 @@ extern "C" {
 #define FOC_PWM_DUTY_MIN            0.05f       /* 最小占空比: 保障下管采样窗口与自举电容充电 */
 #define FOC_PWM_DUTY_MAX            0.95f       /* 最大占空比: 防止自举电容掉电烧上管 */
 
-/* Phase 3 无限流电源软件安全保护参数 (2804 相电阻 2.55Ohm: <=2.0V => 堵转最大 <=0.78A, 1A内温升正常) */
-#define FOC_OPENLOOP_V_LIMIT_V      2.0f        /* 开环相电压绝对硬上限 (V) */
-#define FOC_OPENLOOP_UQ_LOW_V       0.80f       /* 低速档电压 (V, 堵转 <= 0.31A) */
-#define FOC_OPENLOOP_UQ_MID_V       1.15f       /* 中速档电压 (V, 堵转 <= 0.45A) */
-#define FOC_OPENLOOP_UQ_HIGH_V      1.75f       /* 高速档电压 (V, 堵转 <= 0.69A) */
-#define FOC_OPENLOOP_VEL_LOW_RADS   2.0f        /* 低速档: 2 rad/s  (~19 RPM) */
-#define FOC_OPENLOOP_VEL_MID_RADS   12.0f       /* 中速档: 12 rad/s (~115 RPM) */
-#define FOC_OPENLOOP_VEL_HIGH_RADS  35.0f       /* 高速档: 35 rad/s (~334 RPM) */
-#define FOC_OPENLOOP_ACCEL_RADS2    12.0f       /* 开环平滑加减速斜率 (rad/s^2, 防止提速失步) */
-#define FOC_OPENLOOP_RAMP_S         0.8f        /* 软启动升压时间 (s) */
+/* Phase 4 标定与闭环电压 FOC 软件安全参数 (无限流电源下 <=2.0V 堵转最大 0.78A 安全无发热) */
+#define FOC_ALIGN_UD_V              1.00f       /* d 轴吸合标定电压 (V, 电流 ~0.39A) */
+#define FOC_VOLTAGE_FOC_LIMIT_V     2.00f       /* Phase 4 闭环电压模式硬上限 (V) */
+#define FOC_LOOP_FREQ_HZ            5000.0f     /* Phase 4 闭环更新频率 (5 kHz, DWT 精确定时) */
+#define FOC_LOOP_DT_S               (1.0f / FOC_LOOP_FREQ_HZ)
 
 #ifdef __cplusplus
 }

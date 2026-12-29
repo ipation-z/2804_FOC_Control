@@ -29,6 +29,7 @@
 #include "mt6701.h"
 #include "foc_math.h"
 #include "foc_pwm.h"
+#include "foc_core.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -69,6 +70,7 @@ DMA_HandleTypeDef hdma_usart1_tx;
 static bsp_vbus_t g_vbus;
 static mt6701_t g_encoder;
 static foc_pwm_t g_pwm;
+static foc_ctrl_t g_foc;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -135,7 +137,12 @@ int main(void)
   MX_TIM1_Init();
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
-  /* Phase 3: CORDIC + 7段式 SVPWM + 低/中/高速平滑阶梯安全开环测试 (<=1.75V, 堵转<=0.69A) */
+  /* 使能 Cortex-M4 DWT 周期计数器, 实现精准 5 kHz (200us) Phase 4 闭环电压 FOC 节拍 */
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->CYCCNT = 0U;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+
+  /* Phase 4: 自动标定零电角度与极性 + 5 kHz 真·闭环电压 FOC (安全限压 <= 2.0V) */
   bsp_led_boot_sequence();
   vofa_init(&huart1);
   if (bsp_vbus_init(&g_vbus, &hadc1, 0.1f) != HAL_OK)
@@ -147,107 +154,75 @@ int main(void)
     Error_Handler();
   }
 
-  mt6701_init(&g_encoder, &hspi3, ENC_CSN_GPIO_Port, ENC_CSN_Pin, 180.0f);
-  (void)mt6701_update(&g_encoder, 0.001f);
+  /* 5 kHz 闭环下 PLL 带宽设为 220 rad/s (~35 Hz), 跟踪高转速极丝滑 */
+  mt6701_init(&g_encoder, &hspi3, ENC_CSN_GPIO_Port, ENC_CSN_Pin, 220.0f);
+  (void)mt6701_update(&g_encoder, FOC_LOOP_DT_S);
   foc_pwm_init(&g_pwm, &htim1);
+  foc_core_init(&g_foc, &g_encoder, &g_pwm, &g_vbus);
 
-  /* 低(2 rad/s) -> 中(12 rad/s) -> 高(35 rad/s) 每档持续 5 秒循环测试 */
-  const float stage_vel[3] = {
-      FOC_OPENLOOP_VEL_LOW_RADS,
-      FOC_OPENLOOP_VEL_MID_RADS,
-      FOC_OPENLOOP_VEL_HIGH_RADS
-  };
-  const float stage_uq[3] = {
-      FOC_OPENLOOP_UQ_LOW_V,
-      FOC_OPENLOOP_UQ_MID_V,
-      FOC_OPENLOOP_UQ_HIGH_V
-  };
+  /* 开机自动标定 (蓝灯快闪约 1.8 秒, 自动测出 sensor_dir 与双向零电角偏置) */
+  (void)foc_calibrate_sensor(&g_foc);
 
-  float openloop_elec_angle = 0.0f;
-  float openloop_vel_cmd = FOC_OPENLOOP_VEL_LOW_RADS;
-  float openloop_uq_cmd = 0.0f;
-  const float uq_ramp_rate = 1.2f; /* V/s 平滑调压 */
+  /* 正反转对称验收序列 (每 4 秒切一档, 均在安全低压 <= 1.5V 内):
+   * +0.8V(正低) -> +1.5V(正高) -> 0V(停) -> -0.8V(反低) -> -1.5V(反高) -> 0V(停)
+   */
+  const float uq_profile[6] = { 0.80f, 1.50f, 0.00f, -0.80f, -1.50f, 0.00f };
+  uint8_t profile_idx = 0U;
+  uint32_t profile_start_ms = HAL_GetTick();
+  float uq_cmd = 0.0f;
 
-  uint32_t stage_start_ms = HAL_GetTick();
-  uint8_t stage_idx = 0U;
-
-  uint32_t last_1ms_tick = stage_start_ms;
-  uint32_t last_10ms_tick = stage_start_ms;
+  const uint32_t loop_cycles = (uint32_t)(170000000.0f / FOC_LOOP_FREQ_HZ); /* 34000 cycles = 200us */
+  uint32_t last_foc_cyc = DWT->CYCCNT;
+  uint32_t last_10ms_tick = HAL_GetTick();
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+    uint32_t now_cyc = DWT->CYCCNT;
     uint32_t now_ms = HAL_GetTick();
 
-    /* 每 5 秒自动切换下一档位: 低速 -> 中速 -> 高速 -> 低速 */
-    if ((now_ms - stage_start_ms) >= 5000U)
+    /* 5 kHz (每 200us) 执行一次完整电压闭环 FOC: 读角度 -> 算电角 -> CORDIC -> SVPWM */
+    if ((uint32_t)(now_cyc - last_foc_cyc) >= loop_cycles)
     {
-      stage_start_ms = now_ms;
-      stage_idx = (uint8_t)((stage_idx + 1U) % 3U);
-    }
-
-    /* 1 kHz: 更新编码器 + 执行安全限压开环 SVPWM */
-    if ((now_ms - last_1ms_tick) >= 1U)
-    {
-      float dt_s = (float)(now_ms - last_1ms_tick) * 0.001f;
-      last_1ms_tick = now_ms;
+      float dt_s = (float)(uint32_t)(now_cyc - last_foc_cyc) * (1.0f / 170000000.0f);
+      last_foc_cyc = now_cyc;
 
       (void)mt6701_update(&g_encoder, dt_s);
+      foc_update_angle(&g_foc);
 
-      if (bsp_vbus_get_status(&g_vbus) == VBUS_STATUS_OK)
+      if ((g_foc.calibrated != 0U) && (bsp_vbus_get_status(&g_vbus) == VBUS_STATUS_OK))
       {
         if (g_pwm.enabled == 0U)
         {
-          openloop_uq_cmd = 0.0f;
-          openloop_vel_cmd = FOC_OPENLOOP_VEL_LOW_RADS;
-          stage_idx = 0U;
-          stage_start_ms = now_ms;
           (void)foc_pwm_enable(&g_pwm);
         }
 
-        /* 1) 电压平滑斜坡追踪当前档位目标电压 */
-        float target_uq = stage_uq[stage_idx];
-        float du = uq_ramp_rate * dt_s;
-        if (openloop_uq_cmd < target_uq - du) {
-          openloop_uq_cmd += du;
-        } else if (openloop_uq_cmd > target_uq + du) {
-          openloop_uq_cmd -= du;
+        /* 每 4 秒切换一档目标 Uq, 2.5 V/s 软斜坡过渡防启动冲击 */
+        if ((now_ms - profile_start_ms) >= 4000U)
+        {
+          profile_start_ms = now_ms;
+          profile_idx = (uint8_t)((profile_idx + 1U) % 6U);
+        }
+        float target_uq = uq_profile[profile_idx];
+        float du = 2.5f * dt_s;
+        if (uq_cmd < target_uq - du) {
+          uq_cmd += du;
+        } else if (uq_cmd > target_uq + du) {
+          uq_cmd -= du;
         } else {
-          openloop_uq_cmd = target_uq;
+          uq_cmd = target_uq;
         }
 
-        /* 2) 转速平滑加减速斜坡 (防开环加速失步) */
-        float target_vel = stage_vel[stage_idx];
-        float dv = FOC_OPENLOOP_ACCEL_RADS2 * dt_s;
-        if (openloop_vel_cmd < target_vel - dv) {
-          openloop_vel_cmd += dv;
-        } else if (openloop_vel_cmd > target_vel + dv) {
-          openloop_vel_cmd -= dv;
-        } else {
-          openloop_vel_cmd = target_vel;
-        }
-
-        float elec_vel = openloop_vel_cmd * (float)MOTOR_POLE_PAIRS;
-        openloop_elec_angle = foc_wrap_0_2pi(openloop_elec_angle + elec_vel * dt_s);
-
-        float sin_t = 0.0f, cos_t = 1.0f;
-        float u_alpha = 0.0f, u_beta = 0.0f;
-        float ta = 0.5f, tb = 0.5f, tc = 0.5f;
-
-        foc_sincos(openloop_elec_angle, &sin_t, &cos_t);
-        foc_inv_park(0.0f, openloop_uq_cmd, sin_t, cos_t, &u_alpha, &u_beta);
-        foc_svpwm(u_alpha, u_beta, bsp_vbus_get_voltage(&g_vbus), FOC_OPENLOOP_V_LIMIT_V, &ta, &tb, &tc);
-        foc_pwm_set_duty(&g_pwm, ta, tb, tc);
+        foc_set_voltage(&g_foc, 0.0f, uq_cmd);
       }
       else
       {
-        /* 欠压或过压立即关断 6 路 PWM 输出 */
-        openloop_uq_cmd = 0.0f;
+        uq_cmd = 0.0f;
         if (g_pwm.enabled != 0U)
         {
-          foc_pwm_disable(&g_pwm);
+          foc_disable(&g_foc);
         }
       }
     }
@@ -260,25 +235,25 @@ int main(void)
       (void)bsp_vbus_sample(&g_vbus);
 
       bsp_led_state_t led_state = LED_STATE_NORMAL;
-      if (bsp_vbus_get_status(&g_vbus) != VBUS_STATUS_OK)
+      if ((bsp_vbus_get_status(&g_vbus) != VBUS_STATUS_OK) || (g_foc.calibrated == 0U))
       {
         led_state = LED_STATE_FAULT_VBUS;
       }
       bsp_led_update_state(led_state, now_ms);
 
-      /* VOFA+ JustFloat 6 通道调试波形:
-       * I0: 开环目标机械角速度 (rad/s: 2 -> 12 -> 35 阶梯)
-       * I1: MT6701 实测 PLL 角速度 (rad/s, 观察是否紧贴 -2 -> -12 -> -35 无失步!)
-       * I2: MT6701 实测单圈机械角度 (deg, 0 ~ 360)
-       * I3: U 相 7 段式 SVPWM 占空比 ta (0.05 ~ 0.95, 经典马鞍波)
+      /* VOFA+ JustFloat 6 通道验收波形:
+       * I0: 闭环目标 Uq 电压指令 (V: +0.8 / +1.5 / 0 / -0.8 / -1.5 / 0)
+       * I1: 对齐后的实测闭环角速度 (rad/s, 检验正反转速度是否完全对称!)
+       * I2: 实时闭环电角度 (deg, 0 ~ 360)
+       * I3: 标定得到的零电角偏置 (deg, 常量)
        * I4: 滤波后母线电压 (V)
        * I5: MT6701 累计 CRC 错误次数
        */
       float vofa_ch[6];
-      vofa_ch[0] = openloop_vel_cmd;
-      vofa_ch[1] = g_encoder.pll_vel_rads;
-      vofa_ch[2] = g_encoder.mech_angle_deg;
-      vofa_ch[3] = g_pwm.duty_a;
+      vofa_ch[0] = g_foc.uq_cmd;
+      vofa_ch[1] = g_foc.mech_vel_signed;
+      vofa_ch[2] = g_foc.elec_angle_rad * (180.0f / FOC_PI);
+      vofa_ch[3] = g_foc.zero_elec_angle_rad * (180.0f / FOC_PI);
       vofa_ch[4] = bsp_vbus_get_voltage(&g_vbus);
       vofa_ch[5] = (float)g_encoder.crc_err_count;
       (void)vofa_send_justfloat(vofa_ch, 6U);
