@@ -48,7 +48,6 @@ HAL_StatusTypeDef foc_pwm_enable(foc_pwm_t *pwm)
     if (HAL_TIMEx_PWMN_Start(pwm->htim, TIM_CHANNEL_2) != HAL_OK) return HAL_ERROR;
     if (HAL_TIM_PWM_Start(pwm->htim, TIM_CHANNEL_3) != HAL_OK) return HAL_ERROR;
     if (HAL_TIMEx_PWMN_Start(pwm->htim, TIM_CHANNEL_3) != HAL_OK) return HAL_ERROR;
-    if (HAL_TIM_PWM_Start(pwm->htim, TIM_CHANNEL_4) != HAL_OK) return HAL_ERROR;
 
     pwm->enabled = 1U;
     return HAL_OK;
@@ -60,13 +59,13 @@ void foc_pwm_disable(foc_pwm_t *pwm)
         return;
     }
 
+    /* 仅停止 6 路功率输出, 保持 TIM1_CH4 继续运行以维持 20kHz ADC 注入采样节拍 */
     (void)HAL_TIM_PWM_Stop(pwm->htim, TIM_CHANNEL_1);
     (void)HAL_TIMEx_PWMN_Stop(pwm->htim, TIM_CHANNEL_1);
     (void)HAL_TIM_PWM_Stop(pwm->htim, TIM_CHANNEL_2);
     (void)HAL_TIMEx_PWMN_Stop(pwm->htim, TIM_CHANNEL_2);
     (void)HAL_TIM_PWM_Stop(pwm->htim, TIM_CHANNEL_3);
     (void)HAL_TIMEx_PWMN_Stop(pwm->htim, TIM_CHANNEL_3);
-    (void)HAL_TIM_PWM_Stop(pwm->htim, TIM_CHANNEL_4);
 
     __HAL_TIM_SET_COMPARE(pwm->htim, TIM_CHANNEL_1, 0U);
     __HAL_TIM_SET_COMPARE(pwm->htim, TIM_CHANNEL_2, 0U);

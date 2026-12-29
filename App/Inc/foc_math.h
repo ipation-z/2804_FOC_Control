@@ -41,6 +41,18 @@ void foc_inv_park(float ud, float uq, float sin_t, float cos_t,
                   float *u_alpha, float *u_beta);
 
 /**
+ * @brief 三相等幅值 Clarke 变换: (Iu, Iv, Iw) -> (I_alpha, I_beta)
+ */
+void foc_clarke(float iu, float iv, float iw,
+                float *i_alpha, float *i_beta);
+
+/**
+ * @brief Park 变换: (I_alpha, I_beta) -> (Id, Iq)
+ */
+void foc_park(float i_alpha, float i_beta, float sin_t, float cos_t,
+              float *id, float *iq);
+
+/**
  * @brief 7 段式 SVPWM (零序中点注入法, 等价经典扇区 7 段式马鞍波)
  * @param u_alpha   alpha 轴相电压 (V)
  * @param u_beta    beta 轴相电压 (V)

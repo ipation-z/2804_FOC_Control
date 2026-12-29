@@ -82,6 +82,21 @@ void foc_inv_park(float ud, float uq, float sin_t, float cos_t,
     *u_beta  = (ud * sin_t) + (uq * cos_t);
 }
 
+void foc_clarke(float iu, float iv, float iw,
+                float *i_alpha, float *i_beta)
+{
+    /* 等幅值三相对称 Clarke 变换 (天然抑制共模零序噪声) */
+    *i_alpha = (2.0f * iu - iv - iw) * 0.3333333333f;
+    *i_beta  = (iv - iw) * FOC_ONE_BY_SQRT3;
+}
+
+void foc_park(float i_alpha, float i_beta, float sin_t, float cos_t,
+              float *id, float *iq)
+{
+    *id = (i_alpha * cos_t) + (i_beta * sin_t);
+    *iq = (-i_alpha * sin_t) + (i_beta * cos_t);
+}
+
 void foc_svpwm(float u_alpha, float u_beta, float vbus, float v_limit,
                float *ta, float *tb, float *tc)
 {
