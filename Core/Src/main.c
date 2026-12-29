@@ -26,6 +26,7 @@
 #include "bsp_led.h"
 #include "bsp_vbus.h"
 #include "vofa_debug.h"
+#include "mt6701.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -64,6 +65,7 @@ DMA_HandleTypeDef hdma_usart1_tx;
 
 /* USER CODE BEGIN PV */
 static bsp_vbus_t g_vbus;
+static mt6701_t g_encoder;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -130,7 +132,7 @@ int main(void)
   MX_TIM1_Init();
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
-  /* Phase 1: 板级基础验证 (RGB开机自检 + VOFA+ DMA + 母线电压采样) */
+  /* Phase 2: 板级基础 + MT6701 磁编码器 (1kHz 采样与 PLL 测速, 100Hz VOFA+ 波形) */
   bsp_led_boot_sequence();
   vofa_init(&huart1);
   if (bsp_vbus_init(&g_vbus, &hadc1, 0.1f) != HAL_OK)
@@ -138,7 +140,12 @@ int main(void)
     Error_Handler();
   }
 
-  uint32_t last_tick_ms = HAL_GetTick();
+  /* 初始化 MT6701 (PLL 带宽 120 rad/s ≈ 19 Hz, 低速极平滑且响应快) */
+  mt6701_init(&g_encoder, &hspi3, ENC_CSN_GPIO_Port, ENC_CSN_Pin, 120.0f);
+  (void)mt6701_update(&g_encoder, 0.001f);
+
+  uint32_t last_1ms_tick = HAL_GetTick();
+  uint32_t last_10ms_tick = last_1ms_tick;
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -147,32 +154,49 @@ int main(void)
   {
     uint32_t now_ms = HAL_GetTick();
 
-    /* 每 10ms (100Hz) 采样一次母线电压并向 VOFA+ 推一帧波形 */
-    if ((now_ms - last_tick_ms) >= 10U)
+    /* 1 kHz (每 1ms) 读取 MT6701 编码器并更新多圈角度与 PLL 速度 */
+    if ((now_ms - last_1ms_tick) >= 1U)
     {
-      last_tick_ms = now_ms;
+      float dt_s = (float)(now_ms - last_1ms_tick) * 0.001f;
+      last_1ms_tick = now_ms;
+      (void)mt6701_update(&g_encoder, dt_s);
+    }
+
+    /* 100 Hz (每 10ms) 采母线电压 + 更新状态灯 + 向 VOFA+ 推 6 路波形 */
+    if ((now_ms - last_10ms_tick) >= 10U)
+    {
+      last_10ms_tick = now_ms;
 
       (void)bsp_vbus_sample(&g_vbus);
 
-      /* 状态灯联动: 电压正常绿灯慢闪, 欠压/过压红灯快闪 */
-      bsp_led_state_t led_state = (bsp_vbus_get_status(&g_vbus) == VBUS_STATUS_OK)
-                                      ? LED_STATE_NORMAL
-                                      : LED_STATE_FAULT_VBUS;
+      /* 状态灯优先级: 电压异常红灯快闪 > 编码器通信/磁场异常蓝灯快闪 > 正常绿灯慢闪 */
+      bsp_led_state_t led_state = LED_STATE_NORMAL;
+      if (bsp_vbus_get_status(&g_vbus) != VBUS_STATUS_OK)
+      {
+        led_state = LED_STATE_FAULT_VBUS;
+      }
+      else if ((g_encoder.crc_ok == 0U) || (g_encoder.mag_status != MT6701_MAG_OK))
+      {
+        led_state = LED_STATE_CALIBRATING;
+      }
       bsp_led_update_state(led_state, now_ms);
 
-      /* VOFA+ JustFloat 4 通道调试波形:
-       * ch0 (I0): 滤波后母线电压 (V)
-       * ch1 (I1): 原始未滤波母线电压 (V)
-       * ch2 (I2): 1Hz 正弦测试波 (-1.0 ~ +1.0, 用于确认波形绑定与采样率)
-       * ch3 (I3): 母线状态码 (0=正常, 1=欠压, 2=过压)
+      /* VOFA+ JustFloat 6 通道调试波形:
+       * I0: 单圈机械角度 (deg, 0 ~ 360)
+       * I1: 多圈连续机械角度 (rad)
+       * I2: PLL 平滑角速度 (rad/s)
+       * I3: 滤波后母线电压 (V)
+       * I4: MT6701 磁场状态 Mg[3:0] (0=正常, 非0=磁铁过近/过远/异常)
+       * I5: 累计 CRC 错误次数 (正常应恒为 0)
        */
-      float t_sec = (float)now_ms * 0.001f;
-      float vofa_ch[4];
-      vofa_ch[0] = bsp_vbus_get_voltage(&g_vbus);
-      vofa_ch[1] = g_vbus.raw_voltage_v;
-      vofa_ch[2] = sinf(6.2831853f * 1.0f * t_sec);
-      vofa_ch[3] = (float)bsp_vbus_get_status(&g_vbus);
-      (void)vofa_send_justfloat(vofa_ch, 4U);
+      float vofa_ch[6];
+      vofa_ch[0] = g_encoder.mech_angle_deg;
+      vofa_ch[1] = g_encoder.total_angle_rad;
+      vofa_ch[2] = g_encoder.pll_vel_rads;
+      vofa_ch[3] = bsp_vbus_get_voltage(&g_vbus);
+      vofa_ch[4] = (float)g_encoder.mag_status;
+      vofa_ch[5] = (float)g_encoder.crc_err_count;
+      (void)vofa_send_justfloat(vofa_ch, 6U);
     }
     /* USER CODE END WHILE */
 
