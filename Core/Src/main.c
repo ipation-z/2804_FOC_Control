@@ -21,7 +21,10 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include <ctype.h>
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
 #include "foc_config.h"
 #include "bsp_led.h"
 #include "bsp_vbus.h"
@@ -31,6 +34,7 @@
 #include "foc_pwm.h"
 #include "foc_core.h"
 #include "foc_current.h"
+#include "foc_current_loop.h"
 #include "foc_scope.h"
 /* USER CODE END Includes */
 
@@ -74,12 +78,14 @@ mt6701_t g_encoder;
 foc_pwm_t g_pwm;
 foc_ctrl_t g_foc;
 foc_current_t g_curr;
+foc_curr_loop_t g_curr_loop;
 foc_scope_t g_scope;
 
 static volatile uint8_t g_foc_isr_enable = 0U;
-static volatile uint8_t g_scope_auto_armed = 0U;
-volatile float g_uq_target = 0.90f;
-volatile float g_uq_ramped = 0.0f;
+volatile uint8_t g_motor_enable = 1U;
+volatile uint8_t g_step_test_active = 0U;
+volatile uint32_t g_step_test_tick = 0U;
+volatile float g_step_test_amp_a = 0.35f;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -102,7 +108,89 @@ static void MX_USART1_UART_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+static void start_id_step_test(float amp_a)
+{
+  if (amp_a < 0.05f) {
+    amp_a = 0.05f;
+  } else if (amp_a > 0.60f) {
+    amp_a = 0.60f;
+  }
+  g_step_test_active = 0U;
+  g_step_test_amp_a = amp_a;
+  g_step_test_tick = 0U;
+  foc_scope_arm(&g_scope, 1U);
+  g_step_test_active = 1U;
+}
 
+static void process_vofa_command(const char *line)
+{
+  /* 跳过前导空格, 提取大写键名 (IQ / ID / BW / VLIM / EN / STEP) */
+  while (*line == ' ' || *line == '\t') {
+    line++;
+  }
+  char key[8];
+  size_t klen = 0U;
+  while (*line != '\0' && isalpha((unsigned char)*line) && klen < (sizeof(key) - 1U)) {
+    key[klen++] = (char)toupper((unsigned char)*line++);
+  }
+  key[klen] = '\0';
+
+  while (*line == ' ' || *line == '\t' || *line == '=' || *line == ':') {
+    line++;
+  }
+  if (klen == 0U || *line == '\0') {
+    return;
+  }
+
+  char *endptr = NULL;
+  float val = strtof(line, &endptr);
+  if (endptr == line) {
+    return;
+  }
+
+  if (strcmp(key, "IQ") == 0) {
+    g_step_test_active = 0U;
+    if (val > g_curr_loop.i_max) {
+      val = g_curr_loop.i_max;
+    } else if (val < -g_curr_loop.i_max) {
+      val = -g_curr_loop.i_max;
+    }
+    g_curr_loop.iq_ref = val;
+  } else if (strcmp(key, "ID") == 0) {
+    g_step_test_active = 0U;
+    if (val > 0.80f) {
+      val = 0.80f;
+    } else if (val < -0.80f) {
+      val = -0.80f;
+    }
+    g_curr_loop.id_ref = val;
+  } else if (strcmp(key, "BW") == 0) {
+    foc_curr_loop_set_bandwidth(&g_curr_loop, val);
+  } else if (strcmp(key, "VLIM") == 0) {
+    if (val < 0.5f) {
+      val = 0.5f;
+    } else if (val > 6.5f) {
+      val = 6.5f;
+    }
+    g_curr_loop.v_limit = val;
+    g_foc.v_limit = val;
+  } else if (strcmp(key, "EN") == 0) {
+    if (val > 0.5f) {
+      g_curr.ocp_tripped = 0U;
+      g_curr.ocp_consec = 0U;
+      foc_curr_loop_reset(&g_curr_loop);
+      g_motor_enable = 1U;
+    } else {
+      g_step_test_active = 0U;
+      g_curr_loop.id_ref = 0.0f;
+      g_curr_loop.iq_ref = 0.0f;
+      g_motor_enable = 0U;
+    }
+  } else if (strcmp(key, "STEP") == 0) {
+    float amp = (val >= 0.05f && val <= 0.60f) ? val : 0.35f;
+    start_id_step_test(amp);
+  }
+}
 /* USER CODE END 0 */
 
 /**
@@ -146,9 +234,10 @@ int main(void)
   MX_TIM1_Init();
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
-  /* Phase 5: 20 kHz 内部三运放 + ADC1/2 同步注入三相电流采样验证 + 20 kHz 电压闭环 FOC */
+  /* Phase 6: 20 kHz Id/Iq 闭环电流环 (力矩控制) + VOFA+ 实时串口调参 */
   bsp_led_boot_sequence();
   vofa_init(&huart1);
+  vofa_rx_start();
   if (bsp_vbus_init(&g_vbus, &hadc1, 0.1f) != HAL_OK)
   {
     Error_Handler();
@@ -163,6 +252,8 @@ int main(void)
   (void)mt6701_update(&g_encoder, FOC_PWM_PERIOD_S);
   foc_pwm_init(&g_pwm, &htim1);
   foc_core_init(&g_foc, &g_encoder, &g_pwm, &g_vbus);
+  foc_curr_loop_init(&g_curr_loop, FOC_CURR_LOOP_BW_HZ, FOC_CURR_LOOP_I_MAX_A, FOC_CURR_LOOP_V_LIMIT_V);
+  g_foc.v_limit = FOC_CURR_LOOP_V_LIMIT_V;
   foc_scope_init(&g_scope);
 
   /* 1. 启动内部三运放 + ADC1/2 同步注入采样 (20 kHz) 并校准零电流偏置 (1024 帧 ≈ 51ms) */
@@ -179,16 +270,17 @@ int main(void)
     enc_cal_ok = foc_calibrate_sensor(&g_foc);
   }
 
-  /* 3. 标定双通过后, 移交控制权给 20 kHz ADC2 注入中断 */
-  g_uq_target = 0.90f;
-  g_uq_ramped = 0.0f;
+  /* 3. 标定双通过后: 先执行一次 51.2ms 静止 Id 阶跃自检并录波, 随后保持 Iq=0 安全顺滑自由待命 */
+  foc_curr_loop_reset(&g_curr_loop);
   if (curr_cal_ok != 0U && enc_cal_ok != 0U)
   {
+    g_motor_enable = 1U;
+    start_id_step_test(0.35f);
     g_foc_isr_enable = 1U;
   }
 
   uint32_t last_10ms_tick = HAL_GetTick();
-  uint32_t dir_switch_ms = last_10ms_tick;
+  char rx_line[64];
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -197,14 +289,13 @@ int main(void)
   {
     uint32_t now_ms = HAL_GetTick();
 
-    /* 每 5 秒安全切换一次正反转 (+0.9V <-> -0.9V), 方便观察 Iq 符号与相电流对称性 */
-    if ((now_ms - dir_switch_ms) >= 5000U)
+    /* 非阻塞解析 VOFA+ 下发指令 (IQ=0.25 / ID=0 / BW=800 / VLIM=3.0 / EN=0 / STEP=0.35) */
+    while (vofa_rx_readline(rx_line, sizeof(rx_line)) != 0U)
     {
-      dir_switch_ms = now_ms;
-      g_uq_target = (g_uq_target > 0.0f) ? -0.90f : 0.90f;
+      process_vofa_command(rx_line);
     }
 
-    /* 100 Hz: 采母线电压 + 更新状态灯 + 向 VOFA+ 推 6 路三相电流与 Id/Iq 验收波形 */
+    /* 100 Hz: 采母线电压 + 更新状态灯 + 向 VOFA+ 推 6 路电流环实时波形 */
     if ((now_ms - last_10ms_tick) >= 10U)
     {
       last_10ms_tick = now_ms;
@@ -224,21 +315,21 @@ int main(void)
       }
       bsp_led_update_state(led_state, now_ms);
 
-      /* VOFA+ JustFloat 6 通道电流采样验收波形:
-       * I0: U 相电流 Iu (A)
-       * I1: V 相电流 Iv (A)
-       * I2: W 相电流 Iw (A)
-       * I3: d 轴电流 Id_filt (A)
-       * I4: q 轴电流 Iq_filt (A)
-       * I5: 当前闭环电压指令 Uq (V: +0.9 / -0.9)
+      /* VOFA+ JustFloat 6 通道电流环验收波形:
+       * I0: Iq_ref  目标力矩电流 (A)
+       * I1: Iq_filt 实测力矩电流 (A, 捏住转子时紧贴 I0 跟踪!)
+       * I2: Id_ref  目标直轴电流 (A, 正常为 0)
+       * I3: Id_filt 实测直轴电流 (A, 闭环后死锁在 0.000A 附近!)
+       * I4: Uq_out  电流环输出 q 轴电压 (V)
+       * I5: Vel     机械角速度 (rad/s, 已按电机正方向对齐)
        */
       float vofa_ch[6];
-      vofa_ch[0] = g_curr.iu;
-      vofa_ch[1] = g_curr.iv;
-      vofa_ch[2] = g_curr.iw;
+      vofa_ch[0] = g_curr_loop.iq_ref;
+      vofa_ch[1] = g_curr.iq_filt;
+      vofa_ch[2] = g_curr_loop.id_ref;
       vofa_ch[3] = g_curr.id_filt;
-      vofa_ch[4] = g_curr.iq_filt;
-      vofa_ch[5] = g_foc.uq_cmd;
+      vofa_ch[4] = g_curr_loop.uq_out;
+      vofa_ch[5] = g_foc.mech_vel_signed;
       (void)vofa_send_justfloat(vofa_ch, 6U);
     }
     /* USER CODE END WHILE */
@@ -881,7 +972,17 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
   vofa_tx_cplt_handler(huart);
 }
 
-/* 20 kHz (每 50us) TIM1_CH4 触发 ADC1/ADC2 同步注入完成回调: 实时 FOC 核心中断! */
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+  vofa_rx_cplt_handler(huart);
+}
+
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+  vofa_uart_error_handler(huart);
+}
+
+/* 20 kHz (每 50us) TIM1_CH4 触发 ADC1/ADC2 同步注入完成回调: 实时电流闭环 FOC 核心中断! */
 void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *hadc)
 {
   if (hadc->Instance != ADC2)
@@ -897,10 +998,10 @@ void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *hadc)
     return;
   }
 
-  /* 2. 安全联锁: 过流或母线异常立即关断 6 路功率管 */
-  if ((curr_ok == 0U) || (bsp_vbus_get_status(&g_vbus) != VBUS_STATUS_OK))
+  /* 2. 安全联锁: 过流 / 母线异常 / 用户失能时立即关断功率管并清零积分 */
+  if ((curr_ok == 0U) || (bsp_vbus_get_status(&g_vbus) != VBUS_STATUS_OK) || (g_motor_enable == 0U))
   {
-    g_uq_ramped = 0.0f;
+    foc_curr_loop_reset(&g_curr_loop);
     if (g_pwm.enabled != 0U)
     {
       foc_disable(&g_foc);
@@ -908,7 +1009,12 @@ void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *hadc)
     return;
   }
 
-  /* 3. 20 kHz 读取编码器 -> 算电角 -> CORDIC -> Clarke/Park -> SVPWM */
+  if (g_pwm.enabled == 0U)
+  {
+    (void)foc_pwm_enable(&g_pwm);
+  }
+
+  /* 3. 20 kHz 读取编码器 -> 算电角 -> CORDIC -> Clarke/Park */
   (void)mt6701_update(&g_encoder, FOC_PWM_PERIOD_S);
   foc_update_angle(&g_foc);
 
@@ -916,37 +1022,55 @@ void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *hadc)
   foc_sincos(g_foc.elec_angle_rad, &sin_t, &cos_t);
   foc_current_update_dq(&g_curr, sin_t, cos_t);
 
-  /* 平滑斜坡跟踪正反转电压指令 (2.0 V/s) */
-  float target = g_uq_target;
-  float du = 2.0f * FOC_PWM_PERIOD_S;
-  if (g_uq_ramped < target - du) {
-    g_uq_ramped += du;
-  } else if (g_uq_ramped > target + du) {
-    g_uq_ramped -= du;
-  } else {
-    g_uq_ramped = target;
+  /* 4. 可选静止 Id 阶跃自检 (0..5ms=0A, 5..30ms=+amp, 30..51.2ms=0A, 电机不动无反电势干扰) */
+  if (g_step_test_active != 0U)
+  {
+    uint32_t tk = g_step_test_tick;
+    if (tk < 100U) {
+      g_curr_loop.id_ref = 0.0f;
+      g_curr_loop.iq_ref = 0.0f;
+    } else if (tk < 600U) {
+      g_curr_loop.id_ref = g_step_test_amp_a;
+      g_curr_loop.iq_ref = 0.0f;
+    } else if (tk < FOC_SCOPE_LEN) {
+      g_curr_loop.id_ref = 0.0f;
+      g_curr_loop.iq_ref = 0.0f;
+    } else {
+      g_curr_loop.id_ref = 0.0f;
+      g_curr_loop.iq_ref = 0.0f;
+      g_step_test_active = 0U;
+    }
+    g_step_test_tick = tk + 1U;
   }
+
+  /* 5. 20 kHz Id/Iq 电流闭环 PI + 交叉解耦 + 电压圆限幅抗饱和 */
+  float vbus_v = bsp_vbus_get_voltage(&g_vbus);
+  float omega_e = g_foc.mech_vel_signed * (float)MOTOR_POLE_PAIRS;
+  float ud = 0.0f, uq = 0.0f;
+  foc_curr_loop_step(&g_curr_loop, g_curr.id, g_curr.iq,
+                     omega_e, vbus_v, FOC_PWM_PERIOD_S,
+                     &ud, &uq);
+
+  /* 1.5 拍 PWM 延迟电角度超前补偿: 消除高速 (1800+ RPM / 215 Hz 电频率) 下 ~6° 电压矢量滞后导致的 d-q 轴耦合 */
+  float theta_out = foc_wrap_0_2pi(g_foc.elec_angle_rad + (1.5f * FOC_PWM_PERIOD_S * omega_e));
+  float sin_out = sin_t, cos_out = cos_t;
+  foc_sincos(theta_out, &sin_out, &cos_out);
 
   float u_alpha = 0.0f, u_beta = 0.0f;
   float ta = 0.5f, tb = 0.5f, tc = 0.5f;
-  g_foc.ud_cmd = 0.0f;
-  g_foc.uq_cmd = g_uq_ramped;
-  foc_inv_park(0.0f, g_uq_ramped, sin_t, cos_t, &u_alpha, &u_beta);
-  foc_svpwm(u_alpha, u_beta, bsp_vbus_get_voltage(&g_vbus), g_foc.v_limit, &ta, &tb, &tc);
+  g_foc.ud_cmd = ud;
+  g_foc.uq_cmd = uq;
+  foc_inv_park(ud, uq, sin_out, cos_out, &u_alpha, &u_beta);
+  foc_svpwm(u_alpha, u_beta, vbus_v, g_curr_loop.v_limit, &ta, &tb, &tc);
   foc_pwm_set_duty(&g_pwm, ta, tb, tc);
 
-  /* 上电进入稳态 +0.90V 后自动录一帧 20 kHz 原生波形 (1024 点 = 51.2 ms) */
-  if ((g_scope_auto_armed == 0U) && (g_uq_ramped >= 0.89f))
-  {
-    g_scope_auto_armed = 1U;
-    foc_scope_arm(&g_scope, 1U);
-  }
-
+  /* 6. 20 kHz 片内示波器录波 (CH0..3: Id_ref/Id/Iq_ref/Iq [0.1mA]; CH4..5: Ud/Uq [1mV]) */
   foc_scope_isr_push(&g_scope,
-                     g_curr.iu, g_curr.iv, g_curr.iw,
-                     g_curr.id, g_curr.iq, ta,
-                     g_encoder.pll_vel_rads, g_uq_ramped,
-                     bsp_vbus_get_voltage(&g_vbus));
+                     g_curr_loop.id_ref, g_curr.id,
+                     g_curr_loop.iq_ref, g_curr.iq,
+                     ud * 0.1f, uq * 0.1f,
+                     g_foc.mech_vel_signed, g_curr_loop.iq_ref,
+                     vbus_v);
 }
 /* USER CODE END 4 */
 

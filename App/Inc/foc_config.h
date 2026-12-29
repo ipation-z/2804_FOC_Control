@@ -55,6 +55,17 @@ extern "C" {
 #define FOC_LOOP_FREQ_HZ            5000.0f     /* Phase 4 闭环更新频率 (5 kHz, DWT 精确定时) */
 #define FOC_LOOP_DT_S               (1.0f / FOC_LOOP_FREQ_HZ)
 
+/* Phase 6 20 kHz 闭环电流环参数 (实板 5 档辨识 + 19 组零点扫频最优整定)
+ * 实测含 MOS/采样电阻/导线等效回路: R_eff = 2.954 Ohm, L_eff = 0.83 mH => 真实极点 566.4 Hz
+ * 控制器零点精确对消至 566.4 Hz @ 1050 Hz 带宽: Kp = 5.48 V/A, Ki = 19489 V/(A*s)
+ * 2% 调节时间从 0.95ms 压缩至 0.30ms (提速 3.2 倍), 超调 ~1%, 消除凹陷拖尾 */
+#define MOTOR_RS_EFF_OHM            2.954f      /* 实测整回路等效相电阻 (含 50mΩ 采样 + MOS + 导线) */
+#define MOTOR_LS_EFF_H              0.00083f    /* 实测 20 kHz 高频等效相电感 (0.83 mH) */
+#define FOC_CURR_LOOP_BW_HZ         1050.0f     /* 实测最优带宽 1050 Hz (零点锁定 566.4 Hz 真实极点) */
+#define FOC_CURR_LOOP_I_MAX_A       1.80f       /* 放开至电机 2.0A 峰值的 90% (持续堵转请保持 <=1.0A 防烫) */
+#define FOC_CURR_LOOP_V_LIMIT_V     6.50f       /* 完全放开软件电压限幅 (硬件内部按 Vbus*0.5196 锁在线性区) */
+#define FOC_BEMF_FF_FLUX_WB         0.0030f     /* 反电势前馈磁链 (~90% 实测值 0.00332 Wb) */
+
 #ifdef __cplusplus
 }
 #endif
