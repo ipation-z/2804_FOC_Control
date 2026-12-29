@@ -48,6 +48,7 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 # Add sources to executable (upper-layer App / communication layer)
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     App/Src/vofa_debug.c
+    App/Src/app_serial.c
 )
 
 # Add include paths

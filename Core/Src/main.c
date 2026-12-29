@@ -21,10 +21,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include <ctype.h>
-#include <stdlib.h>
-#include <string.h>
 #include "foc_motor.h"
+#include "app_serial.h"
 #include "vofa_debug.h"
 /* USER CODE END Includes */
 
@@ -86,79 +84,7 @@ static void MX_USART1_UART_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-/* 串口 VOFA+ 命令解析 (本轮保持协议与命令集不变, 直接对接底层 foc_motor_* 标准接口) */
-static void process_vofa_command(const char *line)
-{
-  while (*line == ' ' || *line == '\t') {
-    line++;
-  }
-  char key[8];
-  size_t klen = 0U;
-  while (*line != '\0' && isalpha((unsigned char)*line) && klen < (sizeof(key) - 1U)) {
-    key[klen++] = (char)toupper((unsigned char)*line++);
-  }
-  key[klen] = '\0';
 
-  while (*line == ' ' || *line == '\t' || *line == '=' || *line == ':') {
-    line++;
-  }
-  if (klen == 0U || *line == '\0') {
-    return;
-  }
-
-  char *endptr = NULL;
-  float val = strtof(line, &endptr);
-  if (endptr == line) {
-    return;
-  }
-
-  if (strcmp(key, "DEG") == 0) {
-    foc_motor_set_position_deg(&g_motor, val);
-  } else if (strcmp(key, "POS") == 0) {
-    foc_motor_set_position_rad(&g_motor, val);
-  } else if (strcmp(key, "PKP") == 0) {
-    foc_motor_set_pos_kp(&g_motor, val);
-  } else if (strcmp(key, "PKI") == 0) {
-    foc_motor_set_pos_ki(&g_motor, val);
-  } else if (strcmp(key, "PKD") == 0) {
-    foc_motor_set_pos_kd(&g_motor, val);
-  } else if (strcmp(key, "PVMAX") == 0) {
-    foc_motor_set_pos_vel_limit(&g_motor, val);
-  } else if (strcmp(key, "PACC") == 0) {
-    foc_motor_set_pos_accel_limit(&g_motor, val);
-  } else if (strcmp(key, "ZERO") == 0) {
-    foc_motor_set_zero(&g_motor);
-  } else if (strcmp(key, "VEL") == 0) {
-    foc_motor_set_velocity(&g_motor, val);
-  } else if (strcmp(key, "RPM") == 0) {
-    foc_motor_set_velocity_rpm(&g_motor, val);
-  } else if (strcmp(key, "VKP") == 0) {
-    foc_motor_set_vel_kp(&g_motor, val);
-  } else if (strcmp(key, "VKI") == 0) {
-    foc_motor_set_vel_ki(&g_motor, val);
-  } else if (strcmp(key, "VBETA") == 0) {
-    foc_motor_set_vel_beta(&g_motor, val);
-  } else if (strcmp(key, "ACC") == 0) {
-    foc_motor_set_vel_accel_limit(&g_motor, val);
-  } else if (strcmp(key, "IMAX") == 0) {
-    foc_motor_set_vel_iq_limit(&g_motor, val);
-  } else if (strcmp(key, "PLLBW") == 0) {
-    foc_motor_set_observer_bw(&g_motor, val);
-  } else if (strcmp(key, "IQ") == 0) {
-    foc_motor_set_torque_iq(&g_motor, val);
-  } else if (strcmp(key, "ID") == 0) {
-    foc_motor_set_dq_current(&g_motor, val, g_motor.curr_loop.iq_ref);
-  } else if (strcmp(key, "BW") == 0) {
-    foc_motor_set_current_bw(&g_motor, val);
-  } else if (strcmp(key, "VLIM") == 0) {
-    foc_motor_set_voltage_limit(&g_motor, val);
-  } else if (strcmp(key, "EN") == 0) {
-    foc_motor_enable(&g_motor, (val > 0.5f) ? 1U : 0U);
-  } else if (strcmp(key, "STEP") == 0) {
-    float amp = (val >= 0.05f && val <= 0.60f) ? val : 0.35f;
-    foc_motor_start_id_step_test(&g_motor, amp);
-  }
-}
 /* USER CODE END 0 */
 
 /**
@@ -202,9 +128,8 @@ int main(void)
   MX_TIM1_Init();
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
-  /* 1. 初始化串口调试通道 (VOFA+ JustFloat 收发) */
-  vofa_init(&huart1);
-  vofa_rx_start();
+  /* 1. 初始化串口调试与精简命令通道 (VOFA+ JustFloat) */
+  app_serial_init(&huart1, &g_motor);
 
   /* 2. 注入板级外设句柄, 初始化封装后的三环 FOC 底层驱动库 */
   const foc_motor_hw_t motor_hw = {
@@ -231,7 +156,6 @@ int main(void)
   }
 
   uint32_t last_10ms_tick = HAL_GetTick();
-  char rx_line[64];
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -240,30 +164,15 @@ int main(void)
   {
     uint32_t now_ms = HAL_GetTick();
 
-    /* 非阻塞解析 VOFA+ 串口命令 */
-    while (vofa_rx_readline(rx_line, sizeof(rx_line)) != 0U)
-    {
-      process_vofa_command(rx_line);
-    }
+    /* 非阻塞解析精简串口控制命令 */
+    app_serial_poll_rx();
 
     /* 100 Hz: 底层母线监测/状态灯维护 + 推送 VOFA+ 6 通道实时状态 */
     if ((now_ms - last_10ms_tick) >= 10U)
     {
       last_10ms_tick = now_ms;
-
       foc_motor_poll_100hz(&g_motor, now_ms);
-
-      foc_motor_status_t st;
-      foc_motor_get_status(&g_motor, &st);
-
-      float vofa_ch[6];
-      vofa_ch[0] = st.pos_target_deg;
-      vofa_ch[1] = st.pos_deg;
-      vofa_ch[2] = st.pos_err_deg;
-      vofa_ch[3] = st.vel_rads;
-      vofa_ch[4] = st.iq_filt_a;
-      vofa_ch[5] = st.id_filt_a;
-      (void)vofa_send_justfloat(vofa_ch, 6U);
+      app_serial_send_telemetry();
     }
     /* USER CODE END WHILE */
 
