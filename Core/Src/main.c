@@ -27,6 +27,8 @@
 #include "bsp_vbus.h"
 #include "vofa_debug.h"
 #include "mt6701.h"
+#include "foc_math.h"
+#include "foc_pwm.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -66,6 +68,7 @@ DMA_HandleTypeDef hdma_usart1_tx;
 /* USER CODE BEGIN PV */
 static bsp_vbus_t g_vbus;
 static mt6701_t g_encoder;
+static foc_pwm_t g_pwm;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -132,20 +135,44 @@ int main(void)
   MX_TIM1_Init();
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
-  /* Phase 2: 板级基础 + MT6701 磁编码器 (1kHz 采样与 PLL 测速, 100Hz VOFA+ 波形) */
+  /* Phase 3: CORDIC + 7段式 SVPWM + 低/中/高速平滑阶梯安全开环测试 (<=1.75V, 堵转<=0.69A) */
   bsp_led_boot_sequence();
   vofa_init(&huart1);
   if (bsp_vbus_init(&g_vbus, &hadc1, 0.1f) != HAL_OK)
   {
     Error_Handler();
   }
+  if (foc_cordic_init(&hcordic) != HAL_OK)
+  {
+    Error_Handler();
+  }
 
-  /* 初始化 MT6701 (PLL 带宽 120 rad/s ≈ 19 Hz, 低速极平滑且响应快) */
-  mt6701_init(&g_encoder, &hspi3, ENC_CSN_GPIO_Port, ENC_CSN_Pin, 120.0f);
+  mt6701_init(&g_encoder, &hspi3, ENC_CSN_GPIO_Port, ENC_CSN_Pin, 180.0f);
   (void)mt6701_update(&g_encoder, 0.001f);
+  foc_pwm_init(&g_pwm, &htim1);
 
-  uint32_t last_1ms_tick = HAL_GetTick();
-  uint32_t last_10ms_tick = last_1ms_tick;
+  /* 低(2 rad/s) -> 中(12 rad/s) -> 高(35 rad/s) 每档持续 5 秒循环测试 */
+  const float stage_vel[3] = {
+      FOC_OPENLOOP_VEL_LOW_RADS,
+      FOC_OPENLOOP_VEL_MID_RADS,
+      FOC_OPENLOOP_VEL_HIGH_RADS
+  };
+  const float stage_uq[3] = {
+      FOC_OPENLOOP_UQ_LOW_V,
+      FOC_OPENLOOP_UQ_MID_V,
+      FOC_OPENLOOP_UQ_HIGH_V
+  };
+
+  float openloop_elec_angle = 0.0f;
+  float openloop_vel_cmd = FOC_OPENLOOP_VEL_LOW_RADS;
+  float openloop_uq_cmd = 0.0f;
+  const float uq_ramp_rate = 1.2f; /* V/s 平滑调压 */
+
+  uint32_t stage_start_ms = HAL_GetTick();
+  uint8_t stage_idx = 0U;
+
+  uint32_t last_1ms_tick = stage_start_ms;
+  uint32_t last_10ms_tick = stage_start_ms;
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -154,47 +181,105 @@ int main(void)
   {
     uint32_t now_ms = HAL_GetTick();
 
-    /* 1 kHz (每 1ms) 读取 MT6701 编码器并更新多圈角度与 PLL 速度 */
+    /* 每 5 秒自动切换下一档位: 低速 -> 中速 -> 高速 -> 低速 */
+    if ((now_ms - stage_start_ms) >= 5000U)
+    {
+      stage_start_ms = now_ms;
+      stage_idx = (uint8_t)((stage_idx + 1U) % 3U);
+    }
+
+    /* 1 kHz: 更新编码器 + 执行安全限压开环 SVPWM */
     if ((now_ms - last_1ms_tick) >= 1U)
     {
       float dt_s = (float)(now_ms - last_1ms_tick) * 0.001f;
       last_1ms_tick = now_ms;
+
       (void)mt6701_update(&g_encoder, dt_s);
+
+      if (bsp_vbus_get_status(&g_vbus) == VBUS_STATUS_OK)
+      {
+        if (g_pwm.enabled == 0U)
+        {
+          openloop_uq_cmd = 0.0f;
+          openloop_vel_cmd = FOC_OPENLOOP_VEL_LOW_RADS;
+          stage_idx = 0U;
+          stage_start_ms = now_ms;
+          (void)foc_pwm_enable(&g_pwm);
+        }
+
+        /* 1) 电压平滑斜坡追踪当前档位目标电压 */
+        float target_uq = stage_uq[stage_idx];
+        float du = uq_ramp_rate * dt_s;
+        if (openloop_uq_cmd < target_uq - du) {
+          openloop_uq_cmd += du;
+        } else if (openloop_uq_cmd > target_uq + du) {
+          openloop_uq_cmd -= du;
+        } else {
+          openloop_uq_cmd = target_uq;
+        }
+
+        /* 2) 转速平滑加减速斜坡 (防开环加速失步) */
+        float target_vel = stage_vel[stage_idx];
+        float dv = FOC_OPENLOOP_ACCEL_RADS2 * dt_s;
+        if (openloop_vel_cmd < target_vel - dv) {
+          openloop_vel_cmd += dv;
+        } else if (openloop_vel_cmd > target_vel + dv) {
+          openloop_vel_cmd -= dv;
+        } else {
+          openloop_vel_cmd = target_vel;
+        }
+
+        float elec_vel = openloop_vel_cmd * (float)MOTOR_POLE_PAIRS;
+        openloop_elec_angle = foc_wrap_0_2pi(openloop_elec_angle + elec_vel * dt_s);
+
+        float sin_t = 0.0f, cos_t = 1.0f;
+        float u_alpha = 0.0f, u_beta = 0.0f;
+        float ta = 0.5f, tb = 0.5f, tc = 0.5f;
+
+        foc_sincos(openloop_elec_angle, &sin_t, &cos_t);
+        foc_inv_park(0.0f, openloop_uq_cmd, sin_t, cos_t, &u_alpha, &u_beta);
+        foc_svpwm(u_alpha, u_beta, bsp_vbus_get_voltage(&g_vbus), FOC_OPENLOOP_V_LIMIT_V, &ta, &tb, &tc);
+        foc_pwm_set_duty(&g_pwm, ta, tb, tc);
+      }
+      else
+      {
+        /* 欠压或过压立即关断 6 路 PWM 输出 */
+        openloop_uq_cmd = 0.0f;
+        if (g_pwm.enabled != 0U)
+        {
+          foc_pwm_disable(&g_pwm);
+        }
+      }
     }
 
-    /* 100 Hz (每 10ms) 采母线电压 + 更新状态灯 + 向 VOFA+ 推 6 路波形 */
+    /* 100 Hz: 采母线电压 + 更新状态灯 + 向 VOFA+ 推 6 路验收波形 */
     if ((now_ms - last_10ms_tick) >= 10U)
     {
       last_10ms_tick = now_ms;
 
       (void)bsp_vbus_sample(&g_vbus);
 
-      /* 状态灯优先级: 电压异常红灯快闪 > 编码器通信/磁场异常蓝灯快闪 > 正常绿灯慢闪 */
       bsp_led_state_t led_state = LED_STATE_NORMAL;
       if (bsp_vbus_get_status(&g_vbus) != VBUS_STATUS_OK)
       {
         led_state = LED_STATE_FAULT_VBUS;
       }
-      else if ((g_encoder.crc_ok == 0U) || (g_encoder.mag_status != MT6701_MAG_OK))
-      {
-        led_state = LED_STATE_CALIBRATING;
-      }
       bsp_led_update_state(led_state, now_ms);
 
       /* VOFA+ JustFloat 6 通道调试波形:
-       * I0: 单圈机械角度 (deg, 0 ~ 360)
-       * I1: 多圈连续机械角度 (rad)
-       * I2: PLL 平滑角速度 (rad/s)
-       * I3: 滤波后母线电压 (V)
-       * I4: MT6701 磁场状态 Mg[3:0] (0=正常, 非0=磁铁过近/过远/异常)
-       * I5: 累计 CRC 错误次数 (正常应恒为 0)
+       * I0: 开环目标机械角速度 (rad/s: 2 -> 12 -> 35 阶梯)
+       * I1: MT6701 实测 PLL 角速度 (rad/s, 观察是否紧贴 -2 -> -12 -> -35 无失步!)
+       * I2: MT6701 实测单圈机械角度 (deg, 0 ~ 360)
+       * I3: U 相 7 段式 SVPWM 占空比 ta (0.05 ~ 0.95, 经典马鞍波)
+       * I4: 滤波后母线电压 (V)
+       * I5: MT6701 累计 CRC 错误次数
        */
       float vofa_ch[6];
-      vofa_ch[0] = g_encoder.mech_angle_deg;
-      vofa_ch[1] = g_encoder.total_angle_rad;
-      vofa_ch[2] = g_encoder.pll_vel_rads;
-      vofa_ch[3] = bsp_vbus_get_voltage(&g_vbus);
-      vofa_ch[4] = (float)g_encoder.mag_status;
+      vofa_ch[0] = openloop_vel_cmd;
+      vofa_ch[1] = g_encoder.pll_vel_rads;
+      vofa_ch[2] = g_encoder.mech_angle_deg;
+      vofa_ch[3] = g_pwm.duty_a;
+      vofa_ch[4] = bsp_vbus_get_voltage(&g_vbus);
       vofa_ch[5] = (float)g_encoder.crc_err_count;
       (void)vofa_send_justfloat(vofa_ch, 6U);
     }

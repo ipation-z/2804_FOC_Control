@@ -49,6 +49,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     App/Src/bsp_vbus.c
     App/Src/vofa_debug.c
     App/Src/mt6701.c
+    App/Src/foc_math.c
+    App/Src/foc_pwm.c
 )
 
 # Add include paths
