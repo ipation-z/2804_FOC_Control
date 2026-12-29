@@ -54,6 +54,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     App/Src/foc_core.c
     App/Src/foc_current.c
     App/Src/foc_current_loop.c
+    App/Src/foc_vel_loop.c
     App/Src/foc_scope.c
 )
 

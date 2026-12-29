@@ -65,6 +65,12 @@ void mt6701_set_pll_bandwidth(mt6701_t *enc, float pll_bw_rads);
  */
 uint8_t mt6701_update(mt6701_t *enc, float dt_s);
 
+/**
+ * @brief 带电磁加速度前馈的龙伯格/PLL 速度观测更新 (显著消除高速阶跃观测滞后)
+ * @param accel_ff_rads2  编码器原始方向上的电磁加速度前馈 (rad/s^2)
+ */
+uint8_t mt6701_update_with_ff(mt6701_t *enc, float dt_s, float accel_ff_rads2);
+
 uint8_t mt6701_crc6(uint32_t data18);
 
 #ifdef __cplusplus

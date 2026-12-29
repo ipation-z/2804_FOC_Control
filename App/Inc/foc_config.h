@@ -66,6 +66,20 @@ extern "C" {
 #define FOC_CURR_LOOP_V_LIMIT_V     6.50f       /* 完全放开软件电压限幅 (硬件内部按 Vbus*0.5196 锁在线性区) */
 #define FOC_BEMF_FF_FLUX_WB         0.0030f     /* 反电势前馈磁链 (~90% 实测值 0.00332 Wb) */
 
+/* Phase 7 4 kHz 高响应 2-DOF 速度环参数 (实板多轮扫频最优定参 + 带力矩前馈龙伯格速度观测器)
+ * 实测机械增益 Km ≈ 11500 rad/(s^2*A), 机械极点 p_m ≈ 0.78 rad/s
+ * 实测最优参数: PLL_FF=600 rad/s, Kp=0.028, Ki=2.66 (零点 zv=95 rad/s), beta=0.45
+ * 全速段 (15~140 rad/s) 实测: Ts5%=15.5~20.7ms, 超调 0.4~1.3%, 电流噪声 5.6mA */
+#define FOC_VEL_LOOP_DIV            5U          /* 20 kHz / 5 = 4 kHz (250 us) */
+#define FOC_VEL_LOOP_DT_S           (FOC_PWM_PERIOD_S * (float)FOC_VEL_LOOP_DIV)
+#define FOC_PLL_BW_RADS             600.0f      /* 带力矩前馈龙伯格观测器带宽 (~95 Hz, 零滞后+低噪) */
+#define FOC_OBS_KM_FF               9000.0f     /* 观测器电磁加速度前馈增益 (~80% 实测 Km, 带负载仍稳定) */
+#define FOC_VEL_KP_INIT             0.028f      /* 实测最优比例增益 A / (rad/s) */
+#define FOC_VEL_KI_INIT             2.66f       /* 实测最优积分增益 A / rad (最优零点 zv = 95 rad/s ≈ 15.1 Hz) */
+#define FOC_VEL_BETA_INIT           0.45f       /* 2-DOF 设定值权重 (全速段压制超调至 <1.5%, 同时保留全额抗扰刚度) */
+#define FOC_VEL_IQ_LIMIT_A          1.50f       /* 速度环输出力矩电流上限 (A) */
+#define FOC_VEL_MAX_RADS            220.0f      /* 安全最高角速度上限 (~2100 RPM) */
+
 #ifdef __cplusplus
 }
 #endif

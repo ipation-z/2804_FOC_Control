@@ -159,6 +159,11 @@ void mt6701_init(mt6701_t *enc,
 
 uint8_t mt6701_update(mt6701_t *enc, float dt_s)
 {
+    return mt6701_update_with_ff(enc, dt_s, 0.0f);
+}
+
+uint8_t mt6701_update_with_ff(mt6701_t *enc, float dt_s, float accel_ff_rads2)
+{
     if (enc == NULL || enc->hspi == NULL) {
         return 0U;
     }
@@ -231,13 +236,13 @@ uint8_t mt6701_update(mt6701_t *enc, float dt_s)
     enc->prev_mech_angle_rad = angle_rad;
     enc->total_angle_rad = ((float)enc->full_rotations * MT6701_TWO_PI) + angle_rad;
 
-    /* 5. 更新转速估算 (原始差分 + 二阶 PLL 观测器) */
+    /* 5. 更新转速估算 (带电磁力矩前馈的二阶龙伯格/PLL 观测器) */
     if (dt_s > 0.0f) {
         enc->vel_raw_rads = delta / dt_s;
 
         float pll_err = wrap_pm_pi(angle_rad - enc->pll_pos_rad);
         enc->pll_pos_rad = wrap_0_2pi(enc->pll_pos_rad + (enc->pll_vel_rads + enc->pll_kp * pll_err) * dt_s);
-        enc->pll_vel_rads += (enc->pll_ki * pll_err) * dt_s;
+        enc->pll_vel_rads += ((enc->pll_ki * pll_err) + accel_ff_rads2) * dt_s;
     }
 
     return 1U;

@@ -35,6 +35,7 @@
 #include "foc_core.h"
 #include "foc_current.h"
 #include "foc_current_loop.h"
+#include "foc_vel_loop.h"
 #include "foc_scope.h"
 /* USER CODE END Includes */
 
@@ -79,10 +80,13 @@ foc_pwm_t g_pwm;
 foc_ctrl_t g_foc;
 foc_current_t g_curr;
 foc_curr_loop_t g_curr_loop;
+foc_vel_loop_t g_vel_loop;
 foc_scope_t g_scope;
 
 static volatile uint8_t g_foc_isr_enable = 0U;
+static uint8_t g_vel_div_cnt = 0U;
 volatile uint8_t g_motor_enable = 1U;
+volatile uint8_t g_ctrl_mode = 1U; /* 0=力矩(电流)模式, 1=速度闭环模式 */
 volatile uint8_t g_step_test_active = 0U;
 volatile uint32_t g_step_test_tick = 0U;
 volatile float g_step_test_amp_a = 0.35f;
@@ -148,16 +152,75 @@ static void process_vofa_command(const char *line)
     return;
   }
 
-  if (strcmp(key, "IQ") == 0) {
+  if (strcmp(key, "VEL") == 0) {
     g_step_test_active = 0U;
+    if (g_ctrl_mode != 1U) {
+      foc_vel_loop_reset(&g_vel_loop, g_foc.mech_vel_signed);
+      g_ctrl_mode = 1U;
+    }
+    if (val > g_vel_loop.vel_max) {
+      val = g_vel_loop.vel_max;
+    } else if (val < -g_vel_loop.vel_max) {
+      val = -g_vel_loop.vel_max;
+    }
+    g_vel_loop.vel_target = val;
+  } else if (strcmp(key, "RPM") == 0) {
+    g_step_test_active = 0U;
+    float rads = val * (FOC_TWO_PI / 60.0f);
+    if (g_ctrl_mode != 1U) {
+      foc_vel_loop_reset(&g_vel_loop, g_foc.mech_vel_signed);
+      g_ctrl_mode = 1U;
+    }
+    if (rads > g_vel_loop.vel_max) {
+      rads = g_vel_loop.vel_max;
+    } else if (rads < -g_vel_loop.vel_max) {
+      rads = -g_vel_loop.vel_max;
+    }
+    g_vel_loop.vel_target = rads;
+  } else if (strcmp(key, "VKP") == 0) {
+    if (val >= 0.0f && val <= 0.5f) {
+      g_vel_loop.kp = val;
+    }
+  } else if (strcmp(key, "VKI") == 0) {
+    if (val >= 0.0f && val <= 100.0f) {
+      g_vel_loop.ki = val;
+    }
+  } else if (strcmp(key, "VBETA") == 0) {
+    if (val < 0.0f) {
+      val = 0.0f;
+    } else if (val > 1.0f) {
+      val = 1.0f;
+    }
+    g_vel_loop.beta = val;
+  } else if (strcmp(key, "ACC") == 0) {
+    if (val < 0.0f) {
+      val = 0.0f;
+    }
+    g_vel_loop.accel_limit = val;
+  } else if (strcmp(key, "IMAX") == 0) {
+    if (val < 0.1f) {
+      val = 0.1f;
+    } else if (val > FOC_CURR_LOOP_I_MAX_A) {
+      val = FOC_CURR_LOOP_I_MAX_A;
+    }
+    g_vel_loop.iq_limit = val;
+  } else if (strcmp(key, "PLLBW") == 0) {
+    if (val >= 50.0f && val <= 2000.0f) {
+      mt6701_set_pll_bandwidth(&g_encoder, val);
+    }
+  } else if (strcmp(key, "IQ") == 0) {
+    g_step_test_active = 0U;
+    g_ctrl_mode = 0U;
     if (val > g_curr_loop.i_max) {
       val = g_curr_loop.i_max;
     } else if (val < -g_curr_loop.i_max) {
       val = -g_curr_loop.i_max;
     }
+    g_curr_loop.id_ref = 0.0f;
     g_curr_loop.iq_ref = val;
   } else if (strcmp(key, "ID") == 0) {
     g_step_test_active = 0U;
+    g_ctrl_mode = 0U;
     if (val > 0.80f) {
       val = 0.80f;
     } else if (val < -0.80f) {
@@ -179,14 +242,17 @@ static void process_vofa_command(const char *line)
       g_curr.ocp_tripped = 0U;
       g_curr.ocp_consec = 0U;
       foc_curr_loop_reset(&g_curr_loop);
+      foc_vel_loop_reset(&g_vel_loop, g_foc.mech_vel_signed);
       g_motor_enable = 1U;
     } else {
       g_step_test_active = 0U;
+      g_vel_loop.vel_target = 0.0f;
       g_curr_loop.id_ref = 0.0f;
       g_curr_loop.iq_ref = 0.0f;
       g_motor_enable = 0U;
     }
   } else if (strcmp(key, "STEP") == 0) {
+    g_ctrl_mode = 0U;
     float amp = (val >= 0.05f && val <= 0.60f) ? val : 0.35f;
     start_id_step_test(amp);
   }
@@ -234,7 +300,7 @@ int main(void)
   MX_TIM1_Init();
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
-  /* Phase 6: 20 kHz Id/Iq 闭环电流环 (力矩控制) + VOFA+ 实时串口调参 */
+  /* Phase 7: 4 kHz 2-DOF 速度环 + 20 kHz Id/Iq 电流内环串级控制 + VOFA+ 实时串口调参 */
   bsp_led_boot_sequence();
   vofa_init(&huart1);
   vofa_rx_start();
@@ -247,12 +313,14 @@ int main(void)
     Error_Handler();
   }
 
-  /* 20 kHz 闭环下 PLL 带宽设为 250 rad/s (~40 Hz), 速度丝滑且无相位延迟 */
-  mt6701_init(&g_encoder, &hspi3, ENC_CSN_GPIO_Port, ENC_CSN_Pin, 250.0f);
+  /* 20 kHz 采样下 MT6701 二阶 PLL 速度观测器初始化 */
+  mt6701_init(&g_encoder, &hspi3, ENC_CSN_GPIO_Port, ENC_CSN_Pin, FOC_PLL_BW_RADS);
   (void)mt6701_update(&g_encoder, FOC_PWM_PERIOD_S);
   foc_pwm_init(&g_pwm, &htim1);
   foc_core_init(&g_foc, &g_encoder, &g_pwm, &g_vbus);
   foc_curr_loop_init(&g_curr_loop, FOC_CURR_LOOP_BW_HZ, FOC_CURR_LOOP_I_MAX_A, FOC_CURR_LOOP_V_LIMIT_V);
+  foc_vel_loop_init(&g_vel_loop, FOC_VEL_KP_INIT, FOC_VEL_KI_INIT, FOC_VEL_BETA_INIT,
+                    FOC_VEL_IQ_LIMIT_A, FOC_VEL_MAX_RADS);
   g_foc.v_limit = FOC_CURR_LOOP_V_LIMIT_V;
   foc_scope_init(&g_scope);
 
@@ -263,19 +331,21 @@ int main(void)
   }
   uint8_t curr_cal_ok = foc_current_calibrate_offsets(&g_curr, 1024U);
 
-  /* 2. 在 20 kHz FOC 中断逻辑介入前先完成电角度零偏与方向自动标定 (无 SPI3 竞态) */
+  /* 2. 在 20 kHz FOC 中断逻辑介入前完成全 360° 双向电角度零偏与方向自动标定 */
   uint8_t enc_cal_ok = 0U;
   if (curr_cal_ok != 0U)
   {
     enc_cal_ok = foc_calibrate_sensor(&g_foc);
   }
 
-  /* 3. 标定双通过后: 先执行一次 51.2ms 静止 Id 阶跃自检并录波, 随后保持 Iq=0 安全顺滑自由待命 */
+  /* 3. 标定双通过后进入速度闭环模式 (默认目标 VEL=0 rad/s 安全驻停阻尼待命) */
   foc_curr_loop_reset(&g_curr_loop);
+  foc_vel_loop_reset(&g_vel_loop, g_foc.mech_vel_signed);
+  g_vel_loop.vel_target = 0.0f;
+  g_ctrl_mode = 1U;
   if (curr_cal_ok != 0U && enc_cal_ok != 0U)
   {
     g_motor_enable = 1U;
-    start_id_step_test(0.35f);
     g_foc_isr_enable = 1U;
   }
 
@@ -289,13 +359,13 @@ int main(void)
   {
     uint32_t now_ms = HAL_GetTick();
 
-    /* 非阻塞解析 VOFA+ 下发指令 (IQ=0.25 / ID=0 / BW=800 / VLIM=3.0 / EN=0 / STEP=0.35) */
+    /* 非阻塞解析 VOFA+ 指令 (VEL=50 / RPM=600 / IQ=0.2 / VKP / VKI / VBETA / PLLBW / ACC / EN) */
     while (vofa_rx_readline(rx_line, sizeof(rx_line)) != 0U)
     {
       process_vofa_command(rx_line);
     }
 
-    /* 100 Hz: 采母线电压 + 更新状态灯 + 向 VOFA+ 推 6 路电流环实时波形 */
+    /* 100 Hz: 采母线电压 + 更新状态灯 + 向 VOFA+ 推 6 路速度环验收波形 */
     if ((now_ms - last_10ms_tick) >= 10U)
     {
       last_10ms_tick = now_ms;
@@ -315,21 +385,21 @@ int main(void)
       }
       bsp_led_update_state(led_state, now_ms);
 
-      /* VOFA+ JustFloat 6 通道电流环验收波形:
-       * I0: Iq_ref  目标力矩电流 (A)
-       * I1: Iq_filt 实测力矩电流 (A, 捏住转子时紧贴 I0 跟踪!)
-       * I2: Id_ref  目标直轴电流 (A, 正常为 0)
-       * I3: Id_filt 实测直轴电流 (A, 闭环后死锁在 0.000A 附近!)
-       * I4: Uq_out  电流环输出 q 轴电压 (V)
-       * I5: Vel     机械角速度 (rad/s, 已按电机正方向对齐)
+      /* VOFA+ JustFloat 6 通道速度环验收波形:
+       * I0: vel_target 目标角速度 (rad/s)
+       * I1: vel_meas   实测角速度 (rad/s, 紧贴 I0 跟踪!)
+       * I2: iq_ref     速度环输出目标力矩电流 (A)
+       * I3: iq_filt    实测力矩电流 (A)
+       * I4: id_filt    实测直轴电流 (A, 应锁死 0.000A)
+       * I5: uq_out     内环输出 q 轴电压 (V)
        */
       float vofa_ch[6];
-      vofa_ch[0] = g_curr_loop.iq_ref;
-      vofa_ch[1] = g_curr.iq_filt;
-      vofa_ch[2] = g_curr_loop.id_ref;
-      vofa_ch[3] = g_curr.id_filt;
-      vofa_ch[4] = g_curr_loop.uq_out;
-      vofa_ch[5] = g_foc.mech_vel_signed;
+      vofa_ch[0] = g_vel_loop.vel_ramped;
+      vofa_ch[1] = g_foc.mech_vel_signed;
+      vofa_ch[2] = g_curr_loop.iq_ref;
+      vofa_ch[3] = g_curr.iq_filt;
+      vofa_ch[4] = g_curr.id_filt;
+      vofa_ch[5] = g_curr_loop.uq_out;
       (void)vofa_send_justfloat(vofa_ch, 6U);
     }
     /* USER CODE END WHILE */
@@ -998,10 +1068,11 @@ void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *hadc)
     return;
   }
 
-  /* 2. 安全联锁: 过流 / 母线异常 / 用户失能时立即关断功率管并清零积分 */
+  /* 2. 安全联锁: 过流 / 母线异常 / 用户失能时立即关断功率管并清零双环积分 */
   if ((curr_ok == 0U) || (bsp_vbus_get_status(&g_vbus) != VBUS_STATUS_OK) || (g_motor_enable == 0U))
   {
     foc_curr_loop_reset(&g_curr_loop);
+    foc_vel_loop_reset(&g_vel_loop, g_foc.mech_vel_signed);
     if (g_pwm.enabled != 0U)
     {
       foc_disable(&g_foc);
@@ -1014,16 +1085,30 @@ void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *hadc)
     (void)foc_pwm_enable(&g_pwm);
   }
 
-  /* 3. 20 kHz 读取编码器 -> 算电角 -> CORDIC -> Clarke/Park */
-  (void)mt6701_update(&g_encoder, FOC_PWM_PERIOD_S);
+  /* 3. 20 kHz 读取编码器 (使用上一拍实测 Iq 做电磁加速度前馈, 消除观测器滞后!) -> 算电角 -> CORDIC -> Clarke/Park */
+  float obs_accel_ff = (float)g_foc.sensor_dir * FOC_OBS_KM_FF * g_curr.iq;
+  (void)mt6701_update_with_ff(&g_encoder, FOC_PWM_PERIOD_S, obs_accel_ff);
   foc_update_angle(&g_foc);
 
   float sin_t = 0.0f, cos_t = 1.0f;
   foc_sincos(g_foc.elec_angle_rad, &sin_t, &cos_t);
   foc_current_update_dq(&g_curr, sin_t, cos_t);
 
-  /* 4. 可选静止 Id 阶跃自检 (0..5ms=0A, 5..30ms=+amp, 30..51.2ms=0A, 电机不动无反电势干扰) */
-  if (g_step_test_active != 0U)
+  /* 4. 外环 4 kHz (每 5 拍 20 kHz 中断执行 1 次) 2-DOF 速度环 -> 输出 Iq_ref */
+  if (g_ctrl_mode == 1U)
+  {
+    g_vel_div_cnt++;
+    if (g_vel_div_cnt >= FOC_VEL_LOOP_DIV)
+    {
+      g_vel_div_cnt = 0U;
+      g_curr_loop.id_ref = 0.0f;
+      g_curr_loop.iq_ref = foc_vel_loop_step(&g_vel_loop,
+                                             g_foc.mech_vel_signed,
+                                             FOC_VEL_LOOP_DT_S,
+                                             g_curr_loop.saturated);
+    }
+  }
+  else if (g_step_test_active != 0U)
   {
     uint32_t tk = g_step_test_tick;
     if (tk < 100U) {
@@ -1043,7 +1128,7 @@ void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *hadc)
     g_step_test_tick = tk + 1U;
   }
 
-  /* 5. 20 kHz Id/Iq 电流闭环 PI + 交叉解耦 + 电压圆限幅抗饱和 */
+  /* 5. 内环 20 kHz Id/Iq 电流闭环 PI + 交叉与反电势解耦 + 1.5 拍电角超前补偿 */
   float vbus_v = bsp_vbus_get_voltage(&g_vbus);
   float omega_e = g_foc.mech_vel_signed * (float)MOTOR_POLE_PAIRS;
   float ud = 0.0f, uq = 0.0f;
@@ -1051,7 +1136,6 @@ void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *hadc)
                      omega_e, vbus_v, FOC_PWM_PERIOD_S,
                      &ud, &uq);
 
-  /* 1.5 拍 PWM 延迟电角度超前补偿: 消除高速 (1800+ RPM / 215 Hz 电频率) 下 ~6° 电压矢量滞后导致的 d-q 轴耦合 */
   float theta_out = foc_wrap_0_2pi(g_foc.elec_angle_rad + (1.5f * FOC_PWM_PERIOD_S * omega_e));
   float sin_out = sin_t, cos_out = cos_t;
   foc_sincos(theta_out, &sin_out, &cos_out);
@@ -1064,12 +1148,17 @@ void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *hadc)
   foc_svpwm(u_alpha, u_beta, vbus_v, g_curr_loop.v_limit, &ta, &tb, &tc);
   foc_pwm_set_duty(&g_pwm, ta, tb, tc);
 
-  /* 6. 20 kHz 片内示波器录波 (CH0..3: Id_ref/Id/Iq_ref/Iq [0.1mA]; CH4..5: Ud/Uq [1mV]) */
+  /* 6. 片内高速录波:
+   *    CH0: vel_ramped (0.01 rad/s) | CH1: vel_pll (0.01 rad/s) | CH2: vel_raw (0.01 rad/s)
+   *    CH3: iq_ref (0.1 mA)         | CH4: iq_meas (0.1 mA)     | CH5: id_meas (0.1 mA) */
   foc_scope_isr_push(&g_scope,
-                     g_curr_loop.id_ref, g_curr.id,
-                     g_curr_loop.iq_ref, g_curr.iq,
-                     ud * 0.1f, uq * 0.1f,
-                     g_foc.mech_vel_signed, g_curr_loop.iq_ref,
+                     g_vel_loop.vel_ramped * 0.01f,
+                     g_foc.mech_vel_signed * 0.01f,
+                     ((float)g_foc.sensor_dir * g_encoder.vel_raw_rads) * 0.01f,
+                     g_curr_loop.iq_ref,
+                     g_curr.iq,
+                     g_curr.id,
+                     g_foc.mech_vel_signed, g_vel_loop.vel_target,
                      vbus_v);
 }
 /* USER CODE END 4 */
