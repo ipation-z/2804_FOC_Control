@@ -22,21 +22,10 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <ctype.h>
-#include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#include "foc_config.h"
-#include "bsp_led.h"
-#include "bsp_vbus.h"
+#include "foc_motor.h"
 #include "vofa_debug.h"
-#include "mt6701.h"
-#include "foc_math.h"
-#include "foc_pwm.h"
-#include "foc_core.h"
-#include "foc_current.h"
-#include "foc_current_loop.h"
-#include "foc_vel_loop.h"
-#include "foc_scope.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -74,22 +63,7 @@ UART_HandleTypeDef huart1;
 DMA_HandleTypeDef hdma_usart1_tx;
 
 /* USER CODE BEGIN PV */
-bsp_vbus_t g_vbus;
-mt6701_t g_encoder;
-foc_pwm_t g_pwm;
-foc_ctrl_t g_foc;
-foc_current_t g_curr;
-foc_curr_loop_t g_curr_loop;
-foc_vel_loop_t g_vel_loop;
-foc_scope_t g_scope;
-
-static volatile uint8_t g_foc_isr_enable = 0U;
-static uint8_t g_vel_div_cnt = 0U;
-volatile uint8_t g_motor_enable = 1U;
-volatile uint8_t g_ctrl_mode = 1U; /* 0=力矩(电流)模式, 1=速度闭环模式 */
-volatile uint8_t g_step_test_active = 0U;
-volatile uint32_t g_step_test_tick = 0U;
-volatile float g_step_test_amp_a = 0.35f;
+foc_motor_t g_motor;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -112,23 +86,9 @@ static void MX_USART1_UART_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-static void start_id_step_test(float amp_a)
-{
-  if (amp_a < 0.05f) {
-    amp_a = 0.05f;
-  } else if (amp_a > 0.60f) {
-    amp_a = 0.60f;
-  }
-  g_step_test_active = 0U;
-  g_step_test_amp_a = amp_a;
-  g_step_test_tick = 0U;
-  foc_scope_arm(&g_scope, 1U);
-  g_step_test_active = 1U;
-}
-
+/* 串口 VOFA+ 命令解析 (本轮保持协议与命令集不变, 直接对接底层 foc_motor_* 标准接口) */
 static void process_vofa_command(const char *line)
 {
-  /* 跳过前导空格, 提取大写键名 (IQ / ID / BW / VLIM / EN / STEP) */
   while (*line == ' ' || *line == '\t') {
     line++;
   }
@@ -152,109 +112,51 @@ static void process_vofa_command(const char *line)
     return;
   }
 
-  if (strcmp(key, "VEL") == 0) {
-    g_step_test_active = 0U;
-    if (g_ctrl_mode != 1U) {
-      foc_vel_loop_reset(&g_vel_loop, g_foc.mech_vel_signed);
-      g_ctrl_mode = 1U;
-    }
-    if (val > g_vel_loop.vel_max) {
-      val = g_vel_loop.vel_max;
-    } else if (val < -g_vel_loop.vel_max) {
-      val = -g_vel_loop.vel_max;
-    }
-    g_vel_loop.vel_target = val;
+  if (strcmp(key, "DEG") == 0) {
+    foc_motor_set_position_deg(&g_motor, val);
+  } else if (strcmp(key, "POS") == 0) {
+    foc_motor_set_position_rad(&g_motor, val);
+  } else if (strcmp(key, "PKP") == 0) {
+    foc_motor_set_pos_kp(&g_motor, val);
+  } else if (strcmp(key, "PKI") == 0) {
+    foc_motor_set_pos_ki(&g_motor, val);
+  } else if (strcmp(key, "PKD") == 0) {
+    foc_motor_set_pos_kd(&g_motor, val);
+  } else if (strcmp(key, "PVMAX") == 0) {
+    foc_motor_set_pos_vel_limit(&g_motor, val);
+  } else if (strcmp(key, "PACC") == 0) {
+    foc_motor_set_pos_accel_limit(&g_motor, val);
+  } else if (strcmp(key, "ZERO") == 0) {
+    foc_motor_set_zero(&g_motor);
+  } else if (strcmp(key, "VEL") == 0) {
+    foc_motor_set_velocity(&g_motor, val);
   } else if (strcmp(key, "RPM") == 0) {
-    g_step_test_active = 0U;
-    float rads = val * (FOC_TWO_PI / 60.0f);
-    if (g_ctrl_mode != 1U) {
-      foc_vel_loop_reset(&g_vel_loop, g_foc.mech_vel_signed);
-      g_ctrl_mode = 1U;
-    }
-    if (rads > g_vel_loop.vel_max) {
-      rads = g_vel_loop.vel_max;
-    } else if (rads < -g_vel_loop.vel_max) {
-      rads = -g_vel_loop.vel_max;
-    }
-    g_vel_loop.vel_target = rads;
+    foc_motor_set_velocity_rpm(&g_motor, val);
   } else if (strcmp(key, "VKP") == 0) {
-    if (val >= 0.0f && val <= 0.5f) {
-      g_vel_loop.kp = val;
-    }
+    foc_motor_set_vel_kp(&g_motor, val);
   } else if (strcmp(key, "VKI") == 0) {
-    if (val >= 0.0f && val <= 100.0f) {
-      g_vel_loop.ki = val;
-    }
+    foc_motor_set_vel_ki(&g_motor, val);
   } else if (strcmp(key, "VBETA") == 0) {
-    if (val < 0.0f) {
-      val = 0.0f;
-    } else if (val > 1.0f) {
-      val = 1.0f;
-    }
-    g_vel_loop.beta = val;
+    foc_motor_set_vel_beta(&g_motor, val);
   } else if (strcmp(key, "ACC") == 0) {
-    if (val < 0.0f) {
-      val = 0.0f;
-    }
-    g_vel_loop.accel_limit = val;
+    foc_motor_set_vel_accel_limit(&g_motor, val);
   } else if (strcmp(key, "IMAX") == 0) {
-    if (val < 0.1f) {
-      val = 0.1f;
-    } else if (val > FOC_CURR_LOOP_I_MAX_A) {
-      val = FOC_CURR_LOOP_I_MAX_A;
-    }
-    g_vel_loop.iq_limit = val;
+    foc_motor_set_vel_iq_limit(&g_motor, val);
   } else if (strcmp(key, "PLLBW") == 0) {
-    if (val >= 50.0f && val <= 2000.0f) {
-      mt6701_set_pll_bandwidth(&g_encoder, val);
-    }
+    foc_motor_set_observer_bw(&g_motor, val);
   } else if (strcmp(key, "IQ") == 0) {
-    g_step_test_active = 0U;
-    g_ctrl_mode = 0U;
-    if (val > g_curr_loop.i_max) {
-      val = g_curr_loop.i_max;
-    } else if (val < -g_curr_loop.i_max) {
-      val = -g_curr_loop.i_max;
-    }
-    g_curr_loop.id_ref = 0.0f;
-    g_curr_loop.iq_ref = val;
+    foc_motor_set_torque_iq(&g_motor, val);
   } else if (strcmp(key, "ID") == 0) {
-    g_step_test_active = 0U;
-    g_ctrl_mode = 0U;
-    if (val > 0.80f) {
-      val = 0.80f;
-    } else if (val < -0.80f) {
-      val = -0.80f;
-    }
-    g_curr_loop.id_ref = val;
+    foc_motor_set_dq_current(&g_motor, val, g_motor.curr_loop.iq_ref);
   } else if (strcmp(key, "BW") == 0) {
-    foc_curr_loop_set_bandwidth(&g_curr_loop, val);
+    foc_motor_set_current_bw(&g_motor, val);
   } else if (strcmp(key, "VLIM") == 0) {
-    if (val < 0.5f) {
-      val = 0.5f;
-    } else if (val > 6.5f) {
-      val = 6.5f;
-    }
-    g_curr_loop.v_limit = val;
-    g_foc.v_limit = val;
+    foc_motor_set_voltage_limit(&g_motor, val);
   } else if (strcmp(key, "EN") == 0) {
-    if (val > 0.5f) {
-      g_curr.ocp_tripped = 0U;
-      g_curr.ocp_consec = 0U;
-      foc_curr_loop_reset(&g_curr_loop);
-      foc_vel_loop_reset(&g_vel_loop, g_foc.mech_vel_signed);
-      g_motor_enable = 1U;
-    } else {
-      g_step_test_active = 0U;
-      g_vel_loop.vel_target = 0.0f;
-      g_curr_loop.id_ref = 0.0f;
-      g_curr_loop.iq_ref = 0.0f;
-      g_motor_enable = 0U;
-    }
+    foc_motor_enable(&g_motor, (val > 0.5f) ? 1U : 0U);
   } else if (strcmp(key, "STEP") == 0) {
-    g_ctrl_mode = 0U;
     float amp = (val >= 0.05f && val <= 0.60f) ? val : 0.35f;
-    start_id_step_test(amp);
+    foc_motor_start_id_step_test(&g_motor, amp);
   }
 }
 /* USER CODE END 0 */
@@ -300,53 +202,32 @@ int main(void)
   MX_TIM1_Init();
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
-  /* Phase 7: 4 kHz 2-DOF 速度环 + 20 kHz Id/Iq 电流内环串级控制 + VOFA+ 实时串口调参 */
-  bsp_led_boot_sequence();
+  /* 1. 初始化串口调试通道 (VOFA+ JustFloat 收发) */
   vofa_init(&huart1);
   vofa_rx_start();
-  if (bsp_vbus_init(&g_vbus, &hadc1, 0.1f) != HAL_OK)
+
+  /* 2. 注入板级外设句柄, 初始化封装后的三环 FOC 底层驱动库 */
+  const foc_motor_hw_t motor_hw = {
+    .hadc1       = &hadc1,
+    .hadc2       = &hadc2,
+    .hcordic     = &hcordic,
+    .hopamp1     = &hopamp1,
+    .hopamp2     = &hopamp2,
+    .hopamp3     = &hopamp3,
+    .hspi_enc    = &hspi3,
+    .htim_pwm    = &htim1,
+    .enc_cs_port = ENC_CSN_GPIO_Port,
+    .enc_cs_pin  = ENC_CSN_Pin,
+  };
+  if (foc_motor_init(&g_motor, &motor_hw) != HAL_OK)
   {
     Error_Handler();
   }
-  if (foc_cordic_init(&hcordic) != HAL_OK)
-  {
-    Error_Handler();
-  }
 
-  /* 20 kHz 采样下 MT6701 二阶 PLL 速度观测器初始化 */
-  mt6701_init(&g_encoder, &hspi3, ENC_CSN_GPIO_Port, ENC_CSN_Pin, FOC_PLL_BW_RADS);
-  (void)mt6701_update(&g_encoder, FOC_PWM_PERIOD_S);
-  foc_pwm_init(&g_pwm, &htim1);
-  foc_core_init(&g_foc, &g_encoder, &g_pwm, &g_vbus);
-  foc_curr_loop_init(&g_curr_loop, FOC_CURR_LOOP_BW_HZ, FOC_CURR_LOOP_I_MAX_A, FOC_CURR_LOOP_V_LIMIT_V);
-  foc_vel_loop_init(&g_vel_loop, FOC_VEL_KP_INIT, FOC_VEL_KI_INIT, FOC_VEL_BETA_INIT,
-                    FOC_VEL_IQ_LIMIT_A, FOC_VEL_MAX_RADS);
-  g_foc.v_limit = FOC_CURR_LOOP_V_LIMIT_V;
-  foc_scope_init(&g_scope);
-
-  /* 1. 启动内部三运放 + ADC1/2 同步注入采样 (20 kHz) 并校准零电流偏置 (1024 帧 ≈ 51ms) */
-  if (foc_current_init(&g_curr, &hadc1, &hadc2, &hopamp1, &hopamp2, &hopamp3, &htim1) != HAL_OK)
+  /* 3. 上电标定 (零电流偏置 + 全 360° 电角度零偏), 通过后以位置模式 0.00° 驻停待命 */
+  if (foc_motor_calibrate(&g_motor) != 0U)
   {
-    Error_Handler();
-  }
-  uint8_t curr_cal_ok = foc_current_calibrate_offsets(&g_curr, 1024U);
-
-  /* 2. 在 20 kHz FOC 中断逻辑介入前完成全 360° 双向电角度零偏与方向自动标定 */
-  uint8_t enc_cal_ok = 0U;
-  if (curr_cal_ok != 0U)
-  {
-    enc_cal_ok = foc_calibrate_sensor(&g_foc);
-  }
-
-  /* 3. 标定双通过后进入速度闭环模式 (默认目标 VEL=0 rad/s 安全驻停阻尼待命) */
-  foc_curr_loop_reset(&g_curr_loop);
-  foc_vel_loop_reset(&g_vel_loop, g_foc.mech_vel_signed);
-  g_vel_loop.vel_target = 0.0f;
-  g_ctrl_mode = 1U;
-  if (curr_cal_ok != 0U && enc_cal_ok != 0U)
-  {
-    g_motor_enable = 1U;
-    g_foc_isr_enable = 1U;
+    foc_motor_start(&g_motor, FOC_MODE_POSITION);
   }
 
   uint32_t last_10ms_tick = HAL_GetTick();
@@ -359,47 +240,29 @@ int main(void)
   {
     uint32_t now_ms = HAL_GetTick();
 
-    /* 非阻塞解析 VOFA+ 指令 (VEL=50 / RPM=600 / IQ=0.2 / VKP / VKI / VBETA / PLLBW / ACC / EN) */
+    /* 非阻塞解析 VOFA+ 串口命令 */
     while (vofa_rx_readline(rx_line, sizeof(rx_line)) != 0U)
     {
       process_vofa_command(rx_line);
     }
 
-    /* 100 Hz: 采母线电压 + 更新状态灯 + 向 VOFA+ 推 6 路速度环验收波形 */
+    /* 100 Hz: 底层母线监测/状态灯维护 + 推送 VOFA+ 6 通道实时状态 */
     if ((now_ms - last_10ms_tick) >= 10U)
     {
       last_10ms_tick = now_ms;
 
-      (void)bsp_vbus_sample(&g_vbus);
+      foc_motor_poll_100hz(&g_motor, now_ms);
 
-      bsp_led_state_t led_state = LED_STATE_NORMAL;
-      if (g_curr.ocp_tripped != 0U)
-      {
-        led_state = LED_STATE_FAULT_OCP;
-      }
-      else if ((bsp_vbus_get_status(&g_vbus) != VBUS_STATUS_OK) ||
-               (g_curr.calibrated == 0U) ||
-               (g_foc.calibrated == 0U))
-      {
-        led_state = LED_STATE_FAULT_VBUS;
-      }
-      bsp_led_update_state(led_state, now_ms);
+      foc_motor_status_t st;
+      foc_motor_get_status(&g_motor, &st);
 
-      /* VOFA+ JustFloat 6 通道速度环验收波形:
-       * I0: vel_target 目标角速度 (rad/s)
-       * I1: vel_meas   实测角速度 (rad/s, 紧贴 I0 跟踪!)
-       * I2: iq_ref     速度环输出目标力矩电流 (A)
-       * I3: iq_filt    实测力矩电流 (A)
-       * I4: id_filt    实测直轴电流 (A, 应锁死 0.000A)
-       * I5: uq_out     内环输出 q 轴电压 (V)
-       */
       float vofa_ch[6];
-      vofa_ch[0] = g_vel_loop.vel_ramped;
-      vofa_ch[1] = g_foc.mech_vel_signed;
-      vofa_ch[2] = g_curr_loop.iq_ref;
-      vofa_ch[3] = g_curr.iq_filt;
-      vofa_ch[4] = g_curr.id_filt;
-      vofa_ch[5] = g_curr_loop.uq_out;
+      vofa_ch[0] = st.pos_target_deg;
+      vofa_ch[1] = st.pos_deg;
+      vofa_ch[2] = st.pos_err_deg;
+      vofa_ch[3] = st.vel_rads;
+      vofa_ch[4] = st.iq_filt_a;
+      vofa_ch[5] = st.id_filt_a;
       (void)vofa_send_justfloat(vofa_ch, 6U);
     }
     /* USER CODE END WHILE */
@@ -1052,114 +915,10 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
   vofa_uart_error_handler(huart);
 }
 
-/* 20 kHz (每 50us) TIM1_CH4 触发 ADC1/ADC2 同步注入完成回调: 实时电流闭环 FOC 核心中断! */
+/* 20 kHz (50 us) ADC2 注入完成回调: 全部交由 FOC_Lib 底层驱动引擎处理 */
 void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *hadc)
 {
-  if (hadc->Instance != ADC2)
-  {
-    return;
-  }
-
-  /* 1. 采样三相下桥臂电流 + 零偏校准 + 过流检查 */
-  uint8_t curr_ok = foc_current_isr_sample(&g_curr);
-
-  if (g_foc_isr_enable == 0U)
-  {
-    return;
-  }
-
-  /* 2. 安全联锁: 过流 / 母线异常 / 用户失能时立即关断功率管并清零双环积分 */
-  if ((curr_ok == 0U) || (bsp_vbus_get_status(&g_vbus) != VBUS_STATUS_OK) || (g_motor_enable == 0U))
-  {
-    foc_curr_loop_reset(&g_curr_loop);
-    foc_vel_loop_reset(&g_vel_loop, g_foc.mech_vel_signed);
-    if (g_pwm.enabled != 0U)
-    {
-      foc_disable(&g_foc);
-    }
-    return;
-  }
-
-  if (g_pwm.enabled == 0U)
-  {
-    (void)foc_pwm_enable(&g_pwm);
-  }
-
-  /* 3. 20 kHz 读取编码器 (使用上一拍实测 Iq 做电磁加速度前馈, 消除观测器滞后!) -> 算电角 -> CORDIC -> Clarke/Park */
-  float obs_accel_ff = (float)g_foc.sensor_dir * FOC_OBS_KM_FF * g_curr.iq;
-  (void)mt6701_update_with_ff(&g_encoder, FOC_PWM_PERIOD_S, obs_accel_ff);
-  foc_update_angle(&g_foc);
-
-  float sin_t = 0.0f, cos_t = 1.0f;
-  foc_sincos(g_foc.elec_angle_rad, &sin_t, &cos_t);
-  foc_current_update_dq(&g_curr, sin_t, cos_t);
-
-  /* 4. 外环 4 kHz (每 5 拍 20 kHz 中断执行 1 次) 2-DOF 速度环 -> 输出 Iq_ref */
-  if (g_ctrl_mode == 1U)
-  {
-    g_vel_div_cnt++;
-    if (g_vel_div_cnt >= FOC_VEL_LOOP_DIV)
-    {
-      g_vel_div_cnt = 0U;
-      g_curr_loop.id_ref = 0.0f;
-      g_curr_loop.iq_ref = foc_vel_loop_step(&g_vel_loop,
-                                             g_foc.mech_vel_signed,
-                                             FOC_VEL_LOOP_DT_S,
-                                             g_curr_loop.saturated);
-    }
-  }
-  else if (g_step_test_active != 0U)
-  {
-    uint32_t tk = g_step_test_tick;
-    if (tk < 100U) {
-      g_curr_loop.id_ref = 0.0f;
-      g_curr_loop.iq_ref = 0.0f;
-    } else if (tk < 600U) {
-      g_curr_loop.id_ref = g_step_test_amp_a;
-      g_curr_loop.iq_ref = 0.0f;
-    } else if (tk < FOC_SCOPE_LEN) {
-      g_curr_loop.id_ref = 0.0f;
-      g_curr_loop.iq_ref = 0.0f;
-    } else {
-      g_curr_loop.id_ref = 0.0f;
-      g_curr_loop.iq_ref = 0.0f;
-      g_step_test_active = 0U;
-    }
-    g_step_test_tick = tk + 1U;
-  }
-
-  /* 5. 内环 20 kHz Id/Iq 电流闭环 PI + 交叉与反电势解耦 + 1.5 拍电角超前补偿 */
-  float vbus_v = bsp_vbus_get_voltage(&g_vbus);
-  float omega_e = g_foc.mech_vel_signed * (float)MOTOR_POLE_PAIRS;
-  float ud = 0.0f, uq = 0.0f;
-  foc_curr_loop_step(&g_curr_loop, g_curr.id, g_curr.iq,
-                     omega_e, vbus_v, FOC_PWM_PERIOD_S,
-                     &ud, &uq);
-
-  float theta_out = foc_wrap_0_2pi(g_foc.elec_angle_rad + (1.5f * FOC_PWM_PERIOD_S * omega_e));
-  float sin_out = sin_t, cos_out = cos_t;
-  foc_sincos(theta_out, &sin_out, &cos_out);
-
-  float u_alpha = 0.0f, u_beta = 0.0f;
-  float ta = 0.5f, tb = 0.5f, tc = 0.5f;
-  g_foc.ud_cmd = ud;
-  g_foc.uq_cmd = uq;
-  foc_inv_park(ud, uq, sin_out, cos_out, &u_alpha, &u_beta);
-  foc_svpwm(u_alpha, u_beta, vbus_v, g_curr_loop.v_limit, &ta, &tb, &tc);
-  foc_pwm_set_duty(&g_pwm, ta, tb, tc);
-
-  /* 6. 片内高速录波:
-   *    CH0: vel_ramped (0.01 rad/s) | CH1: vel_pll (0.01 rad/s) | CH2: vel_raw (0.01 rad/s)
-   *    CH3: iq_ref (0.1 mA)         | CH4: iq_meas (0.1 mA)     | CH5: id_meas (0.1 mA) */
-  foc_scope_isr_push(&g_scope,
-                     g_vel_loop.vel_ramped * 0.01f,
-                     g_foc.mech_vel_signed * 0.01f,
-                     ((float)g_foc.sensor_dir * g_encoder.vel_raw_rads) * 0.01f,
-                     g_curr_loop.iq_ref,
-                     g_curr.iq,
-                     g_curr.id,
-                     g_foc.mech_vel_signed, g_vel_loop.vel_target,
-                     vbus_v);
+  foc_motor_isr_20khz(&g_motor, hadc);
 }
 /* USER CODE END 4 */
 

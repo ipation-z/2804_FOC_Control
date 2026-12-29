@@ -80,6 +80,14 @@ extern "C" {
 #define FOC_VEL_IQ_LIMIT_A          1.50f       /* 速度环输出力矩电流上限 (A) */
 #define FOC_VEL_MAX_RADS            220.0f      /* 安全最高角速度上限 (~2100 RPM) */
 
+/* Phase 8 三环串级高精度位置环实测最优参数 (6 阶极点验证: f_gc=15.3Hz, PM=63.9°, 静态噪 1.7mA)
+ * 内环速度闭环 36.1 Hz, 位置环引入 Kd 相位超前零点 + ±3° 末端微积分消除轴承静摩擦微差 */
+#define FOC_POS_KP_INIT             105.0f      /* 实测最优位置比例增益 (1/s) */
+#define FOC_POS_KI_INIT             350.0f      /* 末端 ±3° 精定位微积分增益 (1/s^2, 将 1° 微步误差压至 <0.03°) */
+#define FOC_POS_KD_INIT             0.08f       /* 主动速度阻尼增益 (PM=63.9°, 0.8% 超调, 1.7mA 静音驻停) */
+#define FOC_POS_VEL_LIMIT_RADS      120.0f      /* 位置模式默认最高转速 (~1146 RPM) */
+#define FOC_POS_ACCEL_LIMIT_RADS2   2000.0f     /* 默认梯形轨迹加速度 (平滑无过冲, 设 PACC=0 可切纯阶跃模式) */
+
 #ifdef __cplusplus
 }
 #endif

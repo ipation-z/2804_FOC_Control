@@ -44,6 +44,7 @@ void foc_core_init(foc_ctrl_t *foc, mt6701_t *enc, foc_pwm_t *pwm, bsp_vbus_t *v
     foc->zero_elec_angle_rad = 0.0f;
     foc->measured_pp = 0.0f;
     foc->elec_angle_rad = 0.0f;
+    foc->mech_pos_signed = 0.0f;
     foc->mech_vel_signed = 0.0f;
     foc->ud_cmd = 0.0f;
     foc->uq_cmd = 0.0f;
@@ -178,6 +179,7 @@ void foc_update_angle(foc_ctrl_t *foc)
     }
     float raw_elec = (float)foc->sensor_dir * (float)MOTOR_POLE_PAIRS * foc->enc->mech_angle_rad;
     foc->elec_angle_rad = foc_wrap_0_2pi(raw_elec - foc->zero_elec_angle_rad);
+    foc->mech_pos_signed = (float)foc->sensor_dir * foc->enc->total_angle_rad;
     foc->mech_vel_signed = (float)foc->sensor_dir * foc->enc->pll_vel_rads;
 }
 

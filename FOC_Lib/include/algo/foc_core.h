@@ -1,9 +1,9 @@
 #ifndef FOC_CORE_H
 #define FOC_CORE_H
 
-#include "bsp_vbus.h"
-#include "foc_pwm.h"
-#include "mt6701.h"
+#include "bsp/bsp_vbus.h"
+#include "bsp/foc_pwm.h"
+#include "bsp/mt6701.h"
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -32,6 +32,7 @@ typedef struct {
 
     /* 运行时状态 */
     float elec_angle_rad;       /* 实时电角度 [0, 2*PI) */
+    float mech_pos_signed;      /* 按电机正方向对齐后的多圈连续机械角 (rad) */
     float mech_vel_signed;      /* 按电机正方向对齐后的机械角速度 (rad/s) */
     float ud_cmd;
     float uq_cmd;

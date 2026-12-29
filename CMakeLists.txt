@@ -37,25 +37,17 @@ add_executable(${CMAKE_PROJECT_NAME})
 # Add STM32CubeMX generated sources
 add_subdirectory(cmake/stm32cubemx)
 
+# Add encapsulated 2804 3-loop FOC low-level driver library (target: foc_driver)
+add_subdirectory(FOC_Lib)
+
 # Link directories setup
 target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined library search paths
 )
 
-# Add sources to executable
+# Add sources to executable (upper-layer App / communication layer)
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
-    # Add user sources here
-    App/Src/bsp_led.c
-    App/Src/bsp_vbus.c
     App/Src/vofa_debug.c
-    App/Src/mt6701.c
-    App/Src/foc_math.c
-    App/Src/foc_pwm.c
-    App/Src/foc_core.c
-    App/Src/foc_current.c
-    App/Src/foc_current_loop.c
-    App/Src/foc_vel_loop.c
-    App/Src/foc_scope.c
 )
 
 # Add include paths
@@ -75,6 +67,7 @@ list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)
 # Add linked libraries
 target_link_libraries(${CMAKE_PROJECT_NAME}
     stm32cubemx
+    foc_driver
 
     # Add user defined libraries
     m
